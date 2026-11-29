@@ -181,7 +181,9 @@ TableMaxGap = Annotated[
 RowLimit = Annotated[
     int,
     Field(
-        ge=1, le=5000, description="Maximum retained events per topic, from 1 to 5000."
+        ge=1,
+        le=5000,
+        description="Maximum retained events per topic for samples/summary, or windows per topic for windows; table mode is bounded by max_rows and the character ceiling instead.",
     ),
 ]
 OptionalRowLimit = Annotated[
@@ -209,7 +211,7 @@ CaptureBudget = Annotated[
     ),
 ]
 StartTime = Annotated[
-    float | str | None,
+    Annotated[float, Field(ge=0, allow_inf_nan=False)] | str | None,
     Field(
         description=(
             "Inclusive lower time bound. Numbers are absolute in the selected "
@@ -220,7 +222,7 @@ StartTime = Annotated[
     ),
 ]
 EndTime = Annotated[
-    float | str | None,
+    Annotated[float, Field(ge=0, allow_inf_nan=False)] | str | None,
     Field(
         description=(
             "Exclusive upper time bound. Numbers are absolute in the selected "
@@ -258,8 +260,12 @@ _subscription_buffers: dict[str, list[dict[str, Any]]] = {}
 
 # Nonblocking file recordings. The recording id is both the public handle
 # and the NDJSON filename, so callers never need to rediscover the file.
+# Completed recordings are reaped by a task done-callback; a small bounded
+# cache keeps the latest receipts available to a late nt_stop_recording.
 _recording_tasks: dict[str, asyncio.Task[str]] = {}
 _recorders: dict[str, nt_recorder.Recorder] = {}
+_completed_receipts: dict[str, dict] = {}
+_MAX_COMPLETED_RECEIPTS = 20
 
 
 async def _consume_subscription(
@@ -341,6 +347,24 @@ def _recording_receipt(
     }
 
 
+def _cache_receipt(recording_id: str, receipt: dict) -> None:
+    """Keep a bounded cache of completed recording receipts."""
+    _completed_receipts[recording_id] = receipt
+    while len(_completed_receipts) > _MAX_COMPLETED_RECEIPTS:
+        _completed_receipts.pop(next(iter(_completed_receipts)))
+
+
+def _reap_recording(recording_id: str, task: asyncio.Task[str]) -> None:
+    """Drop a finished recorder and cache its receipt for a late stop call."""
+    recorder = _recorders.pop(recording_id, None)
+    _recording_tasks.pop(recording_id, None)
+    if recorder is None or task.cancelled():
+        return
+    if task.exception() is not None:
+        return
+    _cache_receipt(recording_id, _recording_receipt(recorder, task.result()))
+
+
 def _iso_timestamp(unix_time: float | None) -> str | None:
     """Return a UTC ISO timestamp for a capture-clock value."""
     if unix_time is None:
@@ -379,11 +403,16 @@ def _closed_recording_id(
             return None, "no recording found"
         recording_id = recordings[0]["id"]
     path = os.path.normcase(os.path.abspath(os.path.join(output_dir, recording_id)))
-    for active_id, recorder in _recorders.items():
+    for active_id, recorder in list(_recorders.items()):
         active_path = os.path.normcase(
             os.path.abspath(os.path.join(recorder.output_dir, active_id))
         )
-        if path == active_path and not _recording_tasks[active_id].done():
+        active_task = _recording_tasks.get(active_id)
+        if (
+            path == active_path
+            and active_task is not None
+            and not active_task.done()
+        ):
             return (
                 recording_id,
                 "recording is active; nt_stop_recording closes it before offline queries",
@@ -438,6 +467,53 @@ def _bounded_events(response: dict, key: str, output: str, max_rows: int) -> dic
             response["rows"] -= response[key].pop(topic)["count"]
             response["truncated"] = True
     return response
+
+
+def _bound_table_response(response: dict, max_chars: int) -> dict:
+    """Trim table columns and rows until the whole envelope fits ``max_chars``.
+
+    ``enforce_max_chars`` can only drop table rows; the sibling ``columns``
+    list is outside its trim-able container, so a recording with many long
+    topic names can exceed the ceiling with zero rows. This first drops the
+    alphabetically-last columns (removing their keys from every row) until
+    the empty-table envelope fits, then lets ``enforce_max_chars`` spend the
+    remaining budget on rows.
+    """
+    columns = list(response.get("columns", []))
+    table = response.get("table", [])
+    probe = dict(response)
+    probe["table"] = []
+    probe["columns"] = columns
+    # Reserve the fields this helper may add so the verified envelope still
+    # fits after they are written.
+    probe["columns_truncated"] = True
+    probe["truncated"] = True
+    size = len(json.dumps(probe))
+    dropped_columns = 0
+    while columns and size > max_chars:
+        removed = columns.pop()
+        dropped_columns += 1
+        # Removing a list element saves its JSON text plus ", ". The estimate
+        # over-subtracts for the final element, so verify below.
+        size -= len(json.dumps(removed)) + 2
+        for row in table:
+            values = row.get("values")
+            if isinstance(values, dict):
+                values.pop(removed, None)
+    probe["columns"] = columns
+    while columns and len(json.dumps(probe)) > max_chars:
+        removed = columns.pop()
+        dropped_columns += 1
+        for row in table:
+            values = row.get("values")
+            if isinstance(values, dict):
+                values.pop(removed, None)
+        probe["columns"] = columns
+    response["columns"] = columns
+    if dropped_columns:
+        response["columns_truncated"] = True
+        response["truncated"] = True
+    return enforce_max_chars(response, "table", max_chars)
 
 
 @mcp.tool(
@@ -1000,6 +1076,9 @@ async def nt_start_recording(
     task = asyncio.create_task(recorder.run())
     _recorders[recording_id] = recorder
     _recording_tasks[recording_id] = task
+    task.add_done_callback(
+        lambda finished, rid=recording_id: _reap_recording(rid, finished)
+    )
     # Give run() a chance to create the file and surface immediate I/O errors.
     await asyncio.sleep(0)
     if task.done() and (error := task.exception()) is not None:
@@ -1049,6 +1128,13 @@ async def nt_stop_recording(recording_id: RecordingId) -> dict:
     recorder = _recorders.get(recording_id)
     task = _recording_tasks.get(recording_id)
     if recorder is None or task is None:
+        cached = _completed_receipts.get(recording_id)
+        if cached is not None:
+            return {
+                "connected": manager.is_connected(),
+                "stopped": True,
+                **cached,
+            }
         return {
             "connected": manager.is_connected(),
             "recording_id": recording_id,
@@ -1068,6 +1154,8 @@ async def nt_stop_recording(recording_id: RecordingId) -> dict:
     finally:
         _recorders.pop(recording_id, None)
         _recording_tasks.pop(recording_id, None)
+        # An explicit stop must not look like a later auto-stop replay.
+        _completed_receipts.pop(recording_id, None)
     return {
         "connected": manager.is_connected(),
         "stopped": True,
@@ -1217,14 +1305,16 @@ def nt_query_recording(
     ``output="table"`` resamples selected topics onto a common grid spaced
     by ``table_interval_seconds``; each row is
     ``{"time": t, "values": {topic: value | null}}`` and a topic's last
-    sample is reused only within ``table_max_gap_seconds``.
-    ``limit`` caps entries per topic (windows in window mode) and
-    ``max_rows`` caps the total across topics; the response always states
-    ``rows``, ``total_rows`` and ``truncated`` so clipping is never silent.
-    A bare ``"/"`` prefix is refused; ``nt_get_recording_info`` discovers
-    topic names for a narrower query. A final character ceiling keeps the
-    whole response under 60,000 serialized characters; any rows it drops
-    set ``truncated: True``.
+    sample is reused only within ``table_max_gap_seconds``. Table mode reads
+    every source sample in the window; ``limit`` does not cap per-topic
+    source data there. ``limit`` caps entries per topic for samples/summary
+    and windows per topic for windows; ``max_rows`` caps the total across
+    topics. The response always states ``rows``, ``total_rows`` and
+    ``truncated`` so clipping is never silent, including per-topic window
+    clipping. A bare ``"/"`` prefix is refused; ``nt_get_recording_info``
+    discovers topic names for a narrower query. A final character ceiling
+    keeps the whole response under 60,000 serialized characters; table
+    columns trimmed to fit set ``columns_truncated`` and ``truncated``.
     """
     if output not in ("summary", "samples", "windows", "table"):
         return {
@@ -1295,10 +1385,6 @@ def nt_query_recording(
                 prefixes=prefixes,
                 recording_id=recording_id,
                 output_dir=dir_,
-                start=start,
-                end=end,
-                last_seconds=last_seconds,
-                limit=limit,
                 sample_interval=sample_interval,
                 topics=topics,
                 regex=regex,
@@ -1307,6 +1393,7 @@ def nt_query_recording(
                 max_gap_seconds=table_max_gap_seconds,
                 max_rows=max_rows,
                 time_basis=time_basis,
+                window=window,
             )
         except ValueError as exc:
             return {
@@ -1318,7 +1405,7 @@ def nt_query_recording(
                 "total_rows": 0,
                 "truncated": False,
             }
-        return enforce_max_chars(
+        return _bound_table_response(
             {
                 "recording_id": recording_id,
                 "window": window,
@@ -1330,31 +1417,28 @@ def nt_query_recording(
                 "interval_seconds": table["interval_seconds"],
                 "max_gap_seconds": table["max_gap_seconds"],
             },
-            "table",
             _MAX_RESPONSE_CHARS,
         )
     if output == "windows":
         windows = nt_recorder.get_windows(
             prefixes=prefixes,
-            recording_id=recording_id,
-            output_dir=dir_,
-            start=start,
-            end=end,
-            last_seconds=last_seconds,
-            limit=limit,
             topics=topics,
             regex=regex,
             wildcard=wildcard,
+            recording_id=recording_id,
+            output_dir=dir_,
+            limit=limit,
             gap_seconds=window_gap_seconds,
             time_basis=time_basis,
+            return_meta=True,
+            window=window,
         )
-        total_rows = sum(len(items) for items in windows.values())
         return _bounded_events(
             {
                 "recording_id": recording_id,
-                "window": window,
-                "topics": windows,
-                "total_rows": total_rows,
+                "window": windows["window"],
+                "topics": windows["topics"],
+                "total_rows": windows["total_rows"],
             },
             "topics",
             "windows",
@@ -1364,9 +1448,6 @@ def nt_query_recording(
         prefixes=prefixes,
         recording_id=recording_id,
         output_dir=dir_,
-        start=start,
-        end=end,
-        last_seconds=last_seconds,
         limit=limit,
         sample_interval=sample_interval,
         format="samples",
@@ -1375,6 +1456,7 @@ def nt_query_recording(
         regex=regex,
         wildcard=wildcard,
         time_basis=time_basis,
+        window=window,
     )
     return _bounded_events(
         {

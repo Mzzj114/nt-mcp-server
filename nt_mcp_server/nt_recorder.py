@@ -29,10 +29,10 @@ import re
 import signal
 import sys
 import time
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from .nt_manager import NTConnectError, NTManager, StreamDecimator
-from .nt_types import TopicSelector, summarize
+from .nt_types import TopicSelector, summarize, timing_stats
 
 _CONNECT_TIMEOUT_SECONDS = 5.0
 _CONNECT_POLL_SECONDS = 0.05
@@ -219,14 +219,17 @@ class Recorder:
     async def _idle_watchdog(self) -> None:
         """Stop capture after ``idle_stop_seconds`` without a written event."""
         assert self.idle_stop_seconds is not None
-        interval = min(0.1, self.idle_stop_seconds)
         while True:
-            await asyncio.sleep(interval)
             started = self._capture_started_monotonic or time.monotonic()
             last = self._last_event_monotonic or started
-            if time.monotonic() - last >= self.idle_stop_seconds:
+            remaining = self.idle_stop_seconds - (time.monotonic() - last)
+            if remaining <= 0:
                 self.idle_stopped = True
                 return
+            # Sleep toward the deadline instead of polling at a fixed 10 Hz.
+            # A newly written event resets ``_last_event_monotonic``, so the
+            # next wake recomputes the remaining quiet time.
+            await asyncio.sleep(min(remaining, 1.0))
 
     async def _consume(self, file) -> None:
         async for topic, value, time_seconds in self.manager.subscribe_stream(
@@ -576,6 +579,14 @@ def _parse_time_bound(
             assert capture_started_at is not None
             return capture_started_at + delta
         try:
+            number = float(text)
+        except ValueError:
+            number = None
+        if number is not None:
+            if not math.isfinite(number) or number < 0:
+                raise ValueError("numeric time bounds must be finite and non-negative")
+            return number
+        try:
             parsed = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
         except ValueError as exc:
             raise ValueError(f"invalid ISO-8601 time bound {value!r}") from exc
@@ -615,15 +626,14 @@ def _apply_time_filter(
     return resolved_start, resolved_end
 
 
-def _window_payload(
-    path: str,
+def _build_window(
     time_basis: str,
     start: float | None,
     end: float | None,
+    bounds: tuple[float, float] | None,
+    metadata: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Describe the resolved query window and the recording's actual bounds."""
-    bounds = _time_bounds(path, time_basis)
-    metadata = _read_capture_metadata(path)
     return {
         "basis": time_basis,
         "start": start,
@@ -649,6 +659,47 @@ def _window_payload(
     }
 
 
+def _empty_window(
+    time_basis: str,
+    start: float | str | None,
+    end: float | str | None,
+) -> dict[str, Any]:
+    """Return a window envelope for a missing or empty recording."""
+    _validate_time_basis(time_basis)
+    return _build_window(time_basis, None, None, None, None) | {
+        "start": start,
+        "end": end,
+    }
+
+
+def _resolve_window(
+    path: str,
+    start: float | str | None,
+    end: float | str | None,
+    last_seconds: float | None,
+    time_basis: str,
+) -> tuple[float | None, float | None, dict[str, Any]]:
+    """Resolve bounds and describe the window with a single event scan."""
+    _validate_time_basis(time_basis)
+    metadata = _read_capture_metadata(path)
+    capture_started_at = None
+    if time_basis == "capture":
+        metadata = _require_capture_metadata(path)
+        capture_started_at = float(metadata["capture_started_at"])
+    resolved_start = _parse_time_bound(start, time_basis, capture_started_at)
+    resolved_end = _parse_time_bound(end, time_basis, capture_started_at)
+    bounds = _time_bounds(path, time_basis)
+    if last_seconds is not None and bounds is not None:
+        computed_start = bounds[1] - last_seconds
+        if resolved_start is None or computed_start > resolved_start:
+            resolved_start = computed_start
+    return (
+        resolved_start,
+        resolved_end,
+        _build_window(time_basis, resolved_start, resolved_end, bounds, metadata),
+    )
+
+
 def describe_window(
     recording_id: str | None = None,
     output_dir: str = "./recordings",
@@ -664,23 +715,9 @@ def describe_window(
     """
     path = _resolve_recording(recording_id, output_dir)
     if path is None:
-        return {
-            "basis": time_basis,
-            "start": start,
-            "end": end,
-            "start_iso": None,
-            "end_iso": None,
-            "data_start": None,
-            "data_end": None,
-            "capture_started_at": None,
-            "capture_started_iso": None,
-            "capture_ended_at": None,
-            "capture_ended_iso": None,
-        }
-    resolved_start, resolved_end = _apply_time_filter(
-        path, start, end, last_seconds, time_basis
-    )
-    return _window_payload(path, time_basis, resolved_start, resolved_end)
+        return _empty_window(time_basis, start, end)
+    _, _, window = _resolve_window(path, start, end, last_seconds, time_basis)
+    return window
 
 
 def _meta_result(payload: Any, key: str, rows: int, total_rows: int) -> dict[str, Any]:
@@ -710,6 +747,7 @@ def get_history(
     format: str = "samples",
     return_meta: bool = False,
     time_basis: str = "event",
+    window: dict[str, Any] | None = None,
 ) -> list[dict] | dict:
     """Return the event history for one topic.
 
@@ -728,6 +766,10 @@ def get_history(
     Missing file returns ``[]``. Malformed lines are skipped with a warning
     to stderr.
 
+    ``window`` may carry an already-resolved window (as returned by
+    ``describe_window``); when supplied, its absolute ``start``/``end`` are
+    reused and no extra bounds scan is performed.
+
     With ``return_meta=True`` the return value is
     ``{"samples": [...] | "summary": {...}, "rows": int, "total_rows": int,
     "truncated": bool, "window": {...}}`` instead: ``rows`` is the number of
@@ -737,8 +779,21 @@ def get_history(
     """
     path = _resolve_recording(recording_id, output_dir)
     if path is None:
-        return [] if not return_meta else _meta_result([], "samples", 0, 0)
-    start, end = _apply_time_filter(path, start, end, last_seconds, time_basis)
+        if not return_meta:
+            return []
+        result = _meta_result([], "samples", 0, 0)
+        result["window"] = window or _empty_window(time_basis, start, end)
+        return result
+    if window is not None:
+        start, end = window.get("start"), window.get("end")
+    elif return_meta:
+        start, end, window = _resolve_window(
+            path, start, end, last_seconds, time_basis
+        )
+    else:
+        start, end = _apply_time_filter(
+            path, start, end, last_seconds, time_basis
+        )
     events: list[dict] = []
     total_rows = 0
     decimator = StreamDecimator(
@@ -763,7 +818,7 @@ def get_history(
     if return_meta:
         key = "summary" if format == "summary" else "samples"
         result = _meta_result(events, key, rows, total_rows)
-        result["window"] = _window_payload(path, time_basis, start, end)
+        result["window"] = window
         return result
     return events
 
@@ -817,7 +872,9 @@ def get_recording_info(
             topics.add(topic)
             if (
                 include_activity
+                and selector.matches(topic)
                 and isinstance(timestamp, (int, float))
+                and not isinstance(timestamp, bool)
                 and timestamp > 0
             ):
                 times_by_topic.setdefault(topic, []).append(timestamp)
@@ -881,29 +938,24 @@ def get_recording_info(
 
 
 def _activity_from_times(
-    times: Iterator[float] | list[float],
+    times: Iterable[float],
     global_last: float | None,
 ) -> dict[str, Any]:
     """Summarize one topic's event timing for recording discovery."""
-    positive = sorted(t for t in times if t > 0)
-    if not positive:
+    positive = [t for t in times if t > 0]
+    stats = timing_stats(positive)
+    if not stats:
         return {"count": 0}
-    first = positive[0]
-    last = positive[-1]
-    span = last - first
-    gaps = [later - earlier for earlier, later in zip(positive, positive[1:])]
     return {
         "count": len(positive),
-        "first_time": first,
-        "last_time": last,
-        "span_seconds": span,
-        "mean_interval_seconds": (
-            span / (len(positive) - 1) if len(positive) > 1 else None
-        ),
-        "effective_hz": ((len(positive) - 1) / span) if span > 0 else None,
-        "max_gap_seconds": max(gaps) if gaps else 0.0,
+        "first_time": stats["first_time"],
+        "last_time": stats["max_time"],
+        "span_seconds": stats["span_seconds"],
+        "mean_interval_seconds": stats["mean_interval_seconds"],
+        "effective_hz": stats["effective_hz"],
+        "max_gap_seconds": stats["max_gap_seconds"],
         "last_change_age_seconds": (
-            global_last - last if global_last is not None else None
+            global_last - stats["max_time"] if global_last is not None else None
         ),
     }
 
@@ -921,7 +973,9 @@ def get_windows(
     wildcard: str | None = None,
     gap_seconds: float = 1.0,
     time_basis: str = "event",
-) -> dict[str, list[dict[str, Any]]]:
+    return_meta: bool = False,
+    window: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Return contiguous activity windows per topic.
 
     A window starts when a topic has no event for more than ``gap_seconds``
@@ -929,6 +983,11 @@ def get_windows(
     ``end``, ``duration_seconds``, ``samples`` and
     ``mean_interval_seconds``. ``start`` is inclusive and ``end`` is
     exclusive for the query window. ``limit`` caps windows per topic.
+
+    With ``return_meta=True`` the return value is
+    ``{"topics": {...}, "rows": int, "total_rows": int, "truncated": bool,
+    "window": {...}}`` instead, where ``total_rows`` counts windows before
+    the per-topic ``limit`` clip.
     """
     if gap_seconds <= 0:
         raise ValueError("gap_seconds must be greater than 0")
@@ -937,8 +996,21 @@ def get_windows(
         raise ValueError("at least one topic selector is required")
     path = _resolve_recording(recording_id, output_dir)
     if path is None:
-        return {}
-    start, end = _apply_time_filter(path, start, end, last_seconds, time_basis)
+        if not return_meta:
+            return {}
+        result = _meta_result({}, "topics", 0, 0)
+        result["window"] = window or _empty_window(time_basis, start, end)
+        return result
+    if window is not None:
+        start, end = window.get("start"), window.get("end")
+    elif return_meta:
+        start, end, window = _resolve_window(
+            path, start, end, last_seconds, time_basis
+        )
+    else:
+        start, end = _apply_time_filter(
+            path, start, end, last_seconds, time_basis
+        )
     times: dict[str, list[float]] = {}
     for t, event in _iter_timed_events(path, time_basis):
         topic = event.get("topic")
@@ -953,6 +1025,7 @@ def get_windows(
         times.setdefault(topic, []).append(t)
 
     out: dict[str, list[dict[str, Any]]] = {}
+    total_windows = 0
     for topic, topic_times in times.items():
         topic_times.sort()
         windows: list[dict[str, Any]] = []
@@ -968,9 +1041,15 @@ def get_windows(
                 samples += 1
             window_last = timestamp
         windows.append(_window(window_start, window_last, samples))
+        total_windows += len(windows)
         if limit is not None:
             windows = windows[:limit]
         out[topic] = windows
+    if return_meta:
+        rows = sum(len(items) for items in out.values())
+        result = _meta_result(out, "topics", rows, total_windows)
+        result["window"] = window
+        return result
     return out
 
 
@@ -986,6 +1065,23 @@ def _window(start: float, end: float, samples: int) -> dict[str, Any]:
     }
 
 
+def _empty_table_result(
+    interval_seconds: float,
+    max_gap_seconds: float,
+    window: dict[str, Any],
+) -> dict[str, Any]:
+    """Return the empty table envelope shared by every early return."""
+    return {
+        "columns": [],
+        "table": [],
+        "total_rows": 0,
+        "truncated": False,
+        "interval_seconds": interval_seconds,
+        "max_gap_seconds": max_gap_seconds,
+        "window": window,
+    }
+
+
 def build_table(
     prefixes: list[str] | None = None,
     recording_id: str | None = None,
@@ -993,7 +1089,6 @@ def build_table(
     start: float | str | None = None,
     end: float | str | None = None,
     last_seconds: float | None = None,
-    limit: int | None = None,
     sample_interval: float | None = None,
     topics: list[str] | None = None,
     regex: str | None = None,
@@ -1002,6 +1097,7 @@ def build_table(
     max_gap_seconds: float = 1.0,
     max_rows: int = 5000,
     time_basis: str = "event",
+    window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resample selected topics onto one common time grid.
 
@@ -1010,7 +1106,13 @@ def build_table(
     no more than ``max_gap_seconds`` old; otherwise null. ``max_rows`` caps
     the number of built grid rows, while ``total_rows`` reports the
     uncapped count so clipping is visible. ``start``/``end`` follow the
-    selected ``time_basis``.
+    selected ``time_basis``. There is no per-topic source cap: every sample
+    inside the window contributes, so a dense topic's tail is never silently
+    dropped.
+
+    ``window`` may carry an already-resolved window (as returned by
+    ``describe_window``); when supplied, its absolute ``start``/``end`` are
+    reused and no extra bounds scan is performed.
     """
     if interval_seconds <= 0:
         raise ValueError("interval_seconds must be greater than 0")
@@ -1023,14 +1125,11 @@ def build_table(
         raise ValueError("at least one topic selector is required")
     path = _resolve_recording(recording_id, output_dir)
     if path is None:
-        return {
-            "columns": [],
-            "table": [],
-            "total_rows": 0,
-            "truncated": False,
-            "interval_seconds": interval_seconds,
-            "max_gap_seconds": max_gap_seconds,
-            "window": describe_window(
+        return _empty_table_result(
+            interval_seconds,
+            max_gap_seconds,
+            window
+            or describe_window(
                 recording_id=recording_id,
                 output_dir=output_dir,
                 start=start,
@@ -1038,8 +1137,13 @@ def build_table(
                 last_seconds=last_seconds,
                 time_basis=time_basis,
             ),
-        }
-    start, end = _apply_time_filter(path, start, end, last_seconds, time_basis)
+        )
+    if window is not None:
+        start, end = window.get("start"), window.get("end")
+    else:
+        start, end, window = _resolve_window(
+            path, start, end, last_seconds, time_basis
+        )
     series: dict[str, dict[str, list[Any]]] = {}
     decimator = StreamDecimator(
         sample_interval=(
@@ -1057,21 +1161,11 @@ def build_table(
         if not decimator.keep(topic, event.get("value"), t):
             continue
         bucket = series.setdefault(topic, {"times": [], "values": []})
-        if limit is not None and len(bucket["times"]) >= limit:
-            continue
         bucket["times"].append(t)
         bucket["values"].append(event.get("value"))
 
     if not series:
-        return {
-            "columns": [],
-            "table": [],
-            "total_rows": 0,
-            "truncated": False,
-            "interval_seconds": interval_seconds,
-            "max_gap_seconds": max_gap_seconds,
-            "window": _window_payload(path, time_basis, start, end),
-        }
+        return _empty_table_result(interval_seconds, max_gap_seconds, window)
 
     columns = sorted(series)
     for bucket in series.values():
@@ -1112,9 +1206,8 @@ def build_table(
         "truncated": total_points > len(rows),
         "interval_seconds": interval_seconds,
         "max_gap_seconds": max_gap_seconds,
-        "window": _window_payload(path, time_basis, start, end),
+        "window": window,
     }
-
 
 
 def subscribe_offline(
@@ -1132,6 +1225,7 @@ def subscribe_offline(
     regex: str | None = None,
     wildcard: str | None = None,
     time_basis: str = "event",
+    window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return events matching topic selectors.
 
@@ -1150,6 +1244,10 @@ def subscribe_offline(
     and accepts ISO-8601 or ``+seconds`` bounds relative to capture start;
     legacy recordings without capture timestamps are refused.
 
+    ``window`` may carry an already-resolved window (as returned by
+    ``describe_window``); when supplied, its absolute ``start``/``end`` are
+    reused and no extra bounds scan is performed.
+
     With ``return_meta=True`` the return value is
     ``{"topics": {topic: [...] | summary}, "rows": int, "total_rows": int,
     "truncated": bool, "window": {...}}`` instead: ``rows`` is the number of
@@ -1164,8 +1262,21 @@ def subscribe_offline(
         raise ValueError("at least one topic selector is required")
     path = _resolve_recording(recording_id, output_dir)
     if path is None:
-        return {} if not return_meta else _meta_result({}, "topics", 0, 0)
-    start, end = _apply_time_filter(path, start, end, last_seconds, time_basis)
+        if not return_meta:
+            return {}
+        result = _meta_result({}, "topics", 0, 0)
+        result["window"] = window or _empty_window(time_basis, start, end)
+        return result
+    if window is not None:
+        start, end = window.get("start"), window.get("end")
+    elif return_meta:
+        start, end, window = _resolve_window(
+            path, start, end, last_seconds, time_basis
+        )
+    else:
+        start, end = _apply_time_filter(
+            path, start, end, last_seconds, time_basis
+        )
     out: dict[str, list[dict]] = {}
     total_rows = 0
     decimator = StreamDecimator(
@@ -1193,7 +1304,7 @@ def subscribe_offline(
     if return_meta:
         key = "summary" if format == "summary" else "topics"
         result = _meta_result(out, key, rows, total_rows)
-        result["window"] = _window_payload(path, time_basis, start, end)
+        result["window"] = window
         return result
     return out
 

@@ -11,7 +11,7 @@ import fnmatch
 import json
 import math
 import re
-from typing import Any, Literal
+from typing import Any, Iterable, Literal
 
 try:  # numpy is optional — normalize numpy values only when it is present
     import numpy as np
@@ -148,6 +148,35 @@ def _all_numeric(values: list[Any]) -> bool:
     return all(_is_numeric_scalar(v) for v in values)
 
 
+def timing_stats(times: Iterable[float]) -> dict[str, Any]:
+    """Return shared timing statistics for positive event timestamps.
+
+    Used by both sample summaries and per-topic recording activity so the
+    two paths cannot drift on gap/rate math. Returns ``{}`` when no
+    positive timestamp is available.
+    """
+    positive = sorted(t for t in times if t > 0)
+    if not positive:
+        return {}
+    first_time = positive[0]
+    max_time = positive[-1]
+    span = max_time - first_time
+    gaps = [later - earlier for earlier, later in zip(positive, positive[1:])]
+    return {
+        "first_time": first_time,
+        "min_time": first_time,
+        "max_time": max_time,
+        "span_seconds": span,
+        "mean_interval_seconds": (
+            span / (len(positive) - 1) if len(positive) > 1 else None
+        ),
+        "effective_hz": (
+            (len(positive) - 1) / span if len(positive) > 1 and span > 0 else None
+        ),
+        "max_gap_seconds": max(gaps) if gaps else 0.0,
+    }
+
+
 def summarize(samples: list[dict[str, Any]]) -> dict[str, Any]:
     """Return a summary dict for a list of ``{"time": float, "value": ...}`` samples.
 
@@ -167,33 +196,14 @@ def summarize(samples: list[dict[str, Any]]) -> dict[str, Any]:
         "last_value": last["value"],
         "last_time": last["time"],
     }
-    times = sorted(
+    times = [
         float(sample["time"])
         for sample in samples
         if isinstance(sample.get("time"), (int, float))
         and not isinstance(sample.get("time"), bool)
         and sample["time"] > 0
-    )
-    if times:
-        first_time = times[0]
-        max_time = times[-1]
-        span = max_time - first_time
-        gaps = [later - earlier for earlier, later in zip(times, times[1:])]
-        summary.update(
-            {
-                "first_time": first_time,
-                "min_time": first_time,
-                "max_time": max_time,
-                "span_seconds": span,
-                "mean_interval_seconds": (
-                    span / (len(times) - 1) if len(times) > 1 else None
-                ),
-                "effective_hz": (
-                    (len(times) - 1) / span if len(times) > 1 and span > 0 else None
-                ),
-                "max_gap_seconds": max(gaps) if gaps else 0.0,
-            }
-        )
+    ]
+    summary.update(timing_stats(times))
     if _all_numeric(values):
         nums = [float(v) for v in values]
         mean = sum(nums) / len(nums)

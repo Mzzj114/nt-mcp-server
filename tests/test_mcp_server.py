@@ -25,6 +25,7 @@ import json
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from types import SimpleNamespace
 
 import ntcore
 import pytest
@@ -113,6 +114,7 @@ async def test_mcp_schemas_describe_and_validate_parameters() -> None:
             ("nt_sample", {"topics": [FIXTURE_NAMES[0]], "output": "file"}),
             ("nt_sample", {"topics": [FIXTURE_NAMES[0]], "duration": 0}),
             ("nt_query_recording", {"topics": [FIXTURE_NAMES[0]], "max_rows": -1}),
+            ("nt_query_recording", {"topics": [FIXTURE_NAMES[0]], "start": -1}),
             ("nt_query_recording", {"topics": [FIXTURE_NAMES[0]], "output": "invalid"}),
             ("nt_get_recording_info", {"topic_limit": 1001}),
             ("nt_connect", {"server_port": 65536}),
@@ -843,6 +845,8 @@ async def test_nt_recording_label_and_idle_stop(mcp_synced: None, tmp_path) -> N
     assert start["idle_stop_seconds"] == 0.5
 
     await asyncio.sleep(1.0)
+    assert start["recording_id"] not in nt_mcp_server._recorders
+    assert start["recording_id"] not in nt_mcp_server._recording_tasks
     stop = await nt_mcp_server.nt_stop_recording(start["recording_id"])
     assert stop["stopped"] is True
     assert stop["label"] == "auto-run"
@@ -1068,6 +1072,23 @@ def test_nt_query_recording_windows_respects_budget(tmp_path) -> None:
     assert result["truncated"] is True
 
 
+def test_nt_query_recording_windows_limit_is_visible(tmp_path) -> None:
+    """Per-topic window clipping is reported rather than silent."""
+    recording_id = _write_activity_recording(tmp_path)
+    result = nt_mcp_server.nt_query_recording(
+        prefixes=["/drive/"],
+        recording_id=recording_id,
+        output_dir=str(tmp_path),
+        output="windows",
+        window_gap_seconds=2.0,
+        limit=1,
+    )
+    assert result["rows"] == 2
+    assert result["total_rows"] == 4
+    assert result["truncated"] is True
+    assert all(len(windows) == 1 for windows in result["topics"].values())
+
+
 def _write_capture_recording(tmp_path) -> str:
     """Write a capture-clock recording plus its metadata sidecar."""
     recording = tmp_path / "capture.ndjson"
@@ -1203,6 +1224,63 @@ def test_nt_query_recording_table_respects_budget(tmp_path) -> None:
     assert result["rows"] == 3
     assert result["total_rows"] == 10
     assert result["truncated"] is True
+
+
+def test_nt_query_recording_table_does_not_clip_source_by_limit(tmp_path) -> None:
+    """Table mode keeps every source sample; limit is not a source cap."""
+    recording = tmp_path / "table-source.ndjson"
+    events = [
+        {"time": 1000.0 + index, "topic": "/a", "value": index}
+        for index in range(1500)
+    ]
+    recording.write_text(
+        "\n".join(json.dumps(event) for event in events), encoding="utf-8"
+    )
+    result = nt_mcp_server.nt_query_recording(
+        topics=["/a"],
+        recording_id=recording.name,
+        output_dir=str(tmp_path),
+        start=1000.0,
+        end=2500.0,
+        output="table",
+        table_interval_seconds=2.0,
+        table_max_gap_seconds=2.0,
+        limit=10,
+    )
+    assert result["rows"] == 750
+    assert result["total_rows"] == 750
+    assert result["truncated"] is False
+    assert result["table"][-1]["time"] == 2498.0
+    assert result["table"][-1]["values"]["/a"] == 1498
+
+
+def test_nt_query_recording_table_char_ceiling_trims_columns(tmp_path) -> None:
+    """Long topic names cannot push table output past the 60k ceiling."""
+    topics = [
+        f"/SmartDashboard/{index:03d}/" + "x" * 180 for index in range(500)
+    ]
+    recording = tmp_path / "table-wide.ndjson"
+    with recording.open("w", encoding="utf-8") as file:
+        for topic in topics:
+            file.write(
+                json.dumps({"time": 1000.0, "topic": topic, "value": 1}) + "\n"
+            )
+    result = nt_mcp_server.nt_query_recording(
+        regex=".",
+        recording_id=recording.name,
+        output_dir=str(tmp_path),
+        start=1000.0,
+        end=1001.0,
+        output="table",
+        table_interval_seconds=1.0,
+    )
+    dumped = json.dumps(result)
+    assert len(dumped) <= 60_000
+    assert result["truncated"] is True
+    assert result["columns_truncated"] is True
+    assert result["columns"] == sorted(topics)[: len(result["columns"])]
+    for row in result["table"]:
+        assert set(row["values"]) <= set(result["columns"])
 
 
 @pytest.mark.anyio
@@ -1688,46 +1766,69 @@ async def test_budget_recording_receipt_is_bounded(mcp_synced: None, tmp_path) -
     assert len(receipt) < 20_000, f"receipt serialized to {len(receipt)} chars"
 
 
-@pytest.mark.anyio
 @pytest.mark.parametrize("name_length, preview_count", [(0, 5), (150, 2), (1000, 0)])
+def test_recording_receipt_preview_counts(name_length, preview_count) -> None:
+    """The receipt preview is capped by count and serialized-length budget."""
+    topics = sorted(
+        f"/ReceiptPreview/{name_length}/{index:02d}/" + "x" * name_length
+        for index in range(12)
+    )
+    recorder = SimpleNamespace(
+        topics=topics,
+        capture_duration_seconds=1.0,
+        capture_started_at=1.0,
+        capture_ended_at=2.0,
+        event_span_seconds=0.5,
+        rows=12,
+        truncated=False,
+        label=None,
+        idle_stop_seconds=None,
+        idle_stopped=False,
+        last_activity_age_seconds=0.0,
+    )
+    receipt = nt_mcp_server._recording_receipt(recorder, "receipt.ndjson")
+    assert receipt["topics"] == topics[:preview_count]
+    assert receipt["topics_truncated"] is (preview_count < len(topics))
+    assert receipt["topic_count"] == 12
+    assert len(json.dumps(receipt["topics"])) <= 500
+
+
+@pytest.mark.anyio
 async def test_recording_receipt_topic_preview_preserves_full_discovery(
-    mcp_synced: None, nt_server, tmp_path, name_length, preview_count
+    mcp_synced: None, nt_server, tmp_path
 ) -> None:
     """Short receipts must preserve full capture counts and offline discovery."""
-    topics = [
-        f"/ReceiptPreview/{name_length}/{i:02d}/" + "x" * name_length
-        for i in range(12)
-    ]
+    topics = [f"/ReceiptPreview/{index:02d}" for index in range(12)]
     publishers = [nt_server.getStringTopic(topic).publish() for topic in topics]
     try:
         start = await nt_mcp_server.nt_start_recording(
             topics=topics, output_dir=str(tmp_path)
         )
         recorder = nt_mcp_server._recorders[start["recording_id"]]
-        # Long topic names can be slow to announce; re-publish for a short
-        # window, then validate discovery for the topics that did arrive.
-        for _ in range(10):
+
+        async def republish_until_captured() -> bool:
             for publisher in publishers:
                 publisher.set("sample values must stay out of receipts")
             nt_server.flush()
-            await asyncio.sleep(0.1)
+            return set(recorder._topics) == set(topics)
+
+        assert await wait_until(republish_until_captured, timeout=10.0)
         receipt = await nt_mcp_server.nt_stop_recording(start["recording_id"])
         captured = recorder.topics
-        assert captured, "recorder captured no topics"
+        assert captured == sorted(topics)
         assert receipt["stopped"] is True
         assert receipt["rows"] >= len(captured)
         assert receipt["topic_count"] == len(captured)
-        expected_preview = captured[:preview_count]
+        expected_preview = captured[:5]
         assert receipt["topics"] == expected_preview
         assert len(json.dumps(receipt["topics"])) <= 500
-        assert receipt["topics_truncated"] is (
-            len(captured) > len(expected_preview)
-        )
+        assert receipt["topics_truncated"] is (len(captured) > len(expected_preview))
         assert receipt["truncated"] is False
         assert "sample values must stay out of receipts" not in json.dumps(receipt)
         info = nt_mcp_server.nt_get_recording_info(
-            recording_id=receipt["recording_id"], output_dir=str(tmp_path),
-            prefix=f"/ReceiptPreview/{name_length}/",
+            recording_id=receipt["recording_id"],
+            output_dir=str(tmp_path),
+            prefix="/ReceiptPreview/",
         )
         assert info["topics"] == captured
         assert info["topics_truncated"] is False

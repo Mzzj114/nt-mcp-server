@@ -431,6 +431,24 @@ def test_reader_windows_respects_time_filter_and_limit(tmp_path) -> None:
     assert windows["/drive/x"][0]["end"] == 1002.0
 
 
+def test_reader_windows_return_meta_reports_pre_limit_total(tmp_path) -> None:
+    """Per-topic window clipping is visible through total_rows/truncated."""
+    recording_id = _write_activity_recording(tmp_path)
+    result = nt_recorder.get_windows(
+        prefixes=["/drive/"],
+        recording_id=recording_id,
+        output_dir=str(tmp_path),
+        gap_seconds=2.0,
+        limit=1,
+        return_meta=True,
+    )
+    assert result["rows"] == 2
+    assert result["total_rows"] == 4
+    assert result["truncated"] is True
+    assert all(len(windows) == 1 for windows in result["topics"].values())
+    assert result["window"]["basis"] == "event"
+
+
 def _write_capture_recording(tmp_path) -> str:
     """Write a recording with per-event capture times plus a metadata sidecar."""
     recording = tmp_path / "capture.ndjson"
@@ -627,6 +645,58 @@ def test_reader_capture_basis_rejects_sidecar_without_event_times(tmp_path) -> N
         )
 
 
+def test_reader_capture_basis_skips_events_without_capture_time(tmp_path) -> None:
+    """Capture-basis reads use only events that actually carry capture_time."""
+    recording = tmp_path / "mixed-capture.ndjson"
+    events = [
+        {"time": 5000.0, "capture_time": 1000.0, "topic": "/x", "value": 1},
+        {"time": 5001.0, "topic": "/x", "value": 2},
+        {"time": 5002.0, "capture_time": 1002.0, "topic": "/x", "value": 3},
+    ]
+    recording.write_text(
+        "\n".join(json.dumps(event) for event in events), encoding="utf-8"
+    )
+    (tmp_path / "mixed-capture.meta.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "event_time_fields": ["time", "capture_time"],
+                "capture_started_at": 999.0,
+                "capture_ended_at": 1003.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = nt_recorder.subscribe_offline(
+        topics=["/x"],
+        recording_id=recording.name,
+        output_dir=str(tmp_path),
+        time_basis="capture",
+        return_meta=True,
+    )
+    assert [entry["value"] for entry in result["topics"]["/x"]] == [1, 3]
+    assert result["total_rows"] == 2
+    assert result["window"]["data_start"] == 1000.0
+    assert result["window"]["data_end"] == 1002.0
+
+
+def test_reader_accepts_numeric_string_bounds(tmp_path) -> None:
+    """Numeric strings coerce instead of failing ISO parsing."""
+    recording_id = _write_capture_recording(tmp_path)
+    result = nt_recorder.subscribe_offline(
+        topics=["/x"],
+        recording_id=recording_id,
+        output_dir=str(tmp_path),
+        start="1000.5",
+        end="1003.5",
+        time_basis="capture",
+        return_meta=True,
+    )
+    assert [entry["value"] for entry in result["topics"]["/x"]] == [2]
+    assert result["window"]["start"] == 1000.5
+    assert result["window"]["end"] == 1003.5
+
+
 def test_reader_event_basis_rejects_string_bounds(tmp_path) -> None:
     """ISO/relative strings are ambiguous in the NT event clock."""
     recording_id = _write_capture_recording(tmp_path)
@@ -706,14 +776,24 @@ def test_reader_missing_recording_return_meta_empty() -> None:
         output_dir=".",
         return_meta=True,
     )
-    assert result == {"samples": [], "rows": 0, "total_rows": 0, "truncated": False}
+    assert result["samples"] == []
+    assert result["rows"] == 0
+    assert result["total_rows"] == 0
+    assert result["truncated"] is False
+    assert result["window"]["basis"] == "event"
+    assert result["window"]["data_start"] is None
+    assert result["window"]["data_end"] is None
     result = nt_recorder.subscribe_offline(
         ["/x"],
         recording_id="nonexistent.ndjson",
         output_dir=".",
         return_meta=True,
     )
-    assert result == {"topics": {}, "rows": 0, "total_rows": 0, "truncated": False}
+    assert result["topics"] == {}
+    assert result["rows"] == 0
+    assert result["total_rows"] == 0
+    assert result["truncated"] is False
+    assert result["window"]["basis"] == "event"
 
 
 def _write_synthetic_recording(tmp_path, topic: str, count: int) -> str:
