@@ -564,6 +564,29 @@ def test_build_table_reports_row_budget_clipping(tmp_path) -> None:
     assert table["truncated"] is True
 
 
+@pytest.mark.parametrize("base", [1000.0, 1_700_000_000.0])
+def test_build_table_includes_aligned_final_timestamp(tmp_path, base) -> None:
+    """Floating-point error must not drop an aligned final grid row."""
+    recording = tmp_path / "table-precision.ndjson"
+    events = [
+        {"time": base + index / 10, "topic": "/a", "value": index}
+        for index in range(4)
+    ]
+    recording.write_text(
+        "\n".join(json.dumps(event) for event in events), encoding="utf-8"
+    )
+    table = nt_recorder.build_table(
+        topics=["/a"],
+        recording_id=recording.name,
+        output_dir=str(tmp_path),
+        interval_seconds=0.1,
+    )
+    assert table["total_rows"] == 4
+    assert table["truncated"] is False
+    assert table["table"][-1]["time"] == pytest.approx(base + 0.3)
+    assert table["table"][-1]["values"]["/a"] == 3
+
+
 def test_reader_capture_basis_relative_and_iso_bounds(tmp_path) -> None:
     """Capture-basis queries accept '+seconds' and ISO-8601 bounds."""
     recording_id = _write_capture_recording(tmp_path)

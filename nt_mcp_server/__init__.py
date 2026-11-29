@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import datetime
 import json
+import logging
 import os
 import time
 import uuid
@@ -24,6 +25,7 @@ from . import nt_recorder
 
 mcp = FastMCP("NetworkTables")
 manager = NTManager()
+logger = logging.getLogger(__name__)
 
 _CONNECT_TIMEOUT_SECONDS = 5.0
 _CONNECT_POLL_INTERVAL_SECONDS = 0.05
@@ -355,14 +357,25 @@ def _cache_receipt(recording_id: str, receipt: dict) -> None:
 
 
 def _reap_recording(recording_id: str, task: asyncio.Task[str]) -> None:
-    """Drop a finished recorder and cache its receipt for a late stop call."""
+    """Drop a finished recorder and cache its outcome for a late stop call."""
     recorder = _recorders.pop(recording_id, None)
     _recording_tasks.pop(recording_id, None)
     if recorder is None or task.cancelled():
         return
-    if task.exception() is not None:
+    error = task.exception()
+    if error is not None:
+        # Reading the exception suppresses asyncio's unhandled-task
+        # diagnostic, so log it and cache it for a possible late stop.
+        logger.warning("recording %s failed: %s", recording_id, error)
+        _cache_receipt(
+            recording_id,
+            {"recording_id": recording_id, "stopped": False, "error": str(error)},
+        )
         return
-    _cache_receipt(recording_id, _recording_receipt(recorder, task.result()))
+    _cache_receipt(
+        recording_id,
+        {"stopped": True, **_recording_receipt(recorder, task.result())},
+    )
 
 
 def _iso_timestamp(unix_time: float | None) -> str | None:
@@ -1132,7 +1145,6 @@ async def nt_stop_recording(recording_id: RecordingId) -> dict:
         if cached is not None:
             return {
                 "connected": manager.is_connected(),
-                "stopped": True,
                 **cached,
             }
         return {

@@ -1179,13 +1179,20 @@ def build_table(
     grid_end = end if end is not None else data_end
     if grid_end < grid_start:
         total_points = 0
-    elif end is None:
-        total_points = int(math.floor((grid_end - grid_start) / interval_seconds)) + 1
     else:
-        total_points = int(
-            math.ceil((grid_end - grid_start) / interval_seconds - 1e-9)
-        )
-        total_points = max(0, total_points)
+        span = grid_end - grid_start
+        quotient = span / interval_seconds
+        # Absorb floating-point error in the timestamp subtraction so an
+        # aligned final timestamp is not dropped from the grid.
+        magnitude = max(abs(grid_start), abs(grid_end))
+        tolerance = max(1e-12, 4 * math.ulp(magnitude) / interval_seconds)
+        nearest = round(quotient)
+        if abs(quotient - nearest) <= tolerance:
+            quotient = float(nearest)
+        if end is None:
+            total_points = int(math.floor(quotient)) + 1
+        else:
+            total_points = int(math.ceil(quotient))
     build_count = min(total_points, max_rows)
     rows: list[dict[str, Any]] = []
     for index in range(build_count):

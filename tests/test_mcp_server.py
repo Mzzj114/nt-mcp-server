@@ -1839,6 +1839,34 @@ async def test_recording_receipt_topic_preview_preserves_full_discovery(
 
 
 @pytest.mark.anyio
+async def test_recording_failure_is_preserved_for_late_stop(
+    mcp_synced: None, tmp_path, monkeypatch
+) -> None:
+    """A capture write error must surface on a later stop, not vanish."""
+    async def failing_run(self) -> str:
+        await asyncio.sleep(0.05)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(nt_recorder.Recorder, "run", failing_run)
+    start = await nt_mcp_server.nt_start_recording(
+        topics=[FIXTURE_NAMES[0]], output_dir=str(tmp_path)
+    )
+    recording_id = start["recording_id"]
+    assert start["started"] is True
+
+    async def reaped() -> bool:
+        return (
+            recording_id not in nt_mcp_server._recorders
+            and recording_id not in nt_mcp_server._recording_tasks
+        )
+
+    assert await wait_until(reaped)
+    stop = await nt_mcp_server.nt_stop_recording(recording_id)
+    assert stop["stopped"] is False
+    assert "disk full" in stop["error"]
+
+
+@pytest.mark.anyio
 async def test_budget_samples_mode_max_rows_caps_total_rows(
     mcp_synced: None,
 ) -> None:
