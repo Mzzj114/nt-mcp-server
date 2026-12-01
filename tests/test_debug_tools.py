@@ -1,4 +1,4 @@
-﻿"""Client-level tests for :mod:`nt_mcp_server.nt_debug`.
+"""Client-level tests for :mod:`nt_mcp_server.nt_debug`.
 
 Each test owns a real in-process NT4 server on ``127.0.0.1:5810`` (the
 loopback recipe from ``tests/test_nt_manager.py``), while the module-level
@@ -26,11 +26,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import sys
 import threading
 import time
 import types
 from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 
 import ntcore
 import pytest
@@ -617,7 +619,7 @@ async def test_queued_probe_reports_busy_within_its_own_timeout() -> None:
     manager = BlockingManager()
     first = asyncio.create_task(
         DebugClient(manager).request(
-            "run", {"code": "1"}, timeout=5.0
+            "patch", {"module": "m", "source": ""}, timeout=5.0
         )
     )
     await asyncio.wait_for(manager.first_write.wait(), timeout=5.0)
@@ -639,7 +641,7 @@ async def test_queued_probe_reports_busy_within_its_own_timeout() -> None:
     manager.release.set()
     response = await first
     assert response["state"] == "ok"
-    assert manager.writes[0]["op"] == "run"
+    assert manager.writes[0]["op"] == "patch"
 
 
 class LateReplyManager:
@@ -719,6 +721,46 @@ async def test_the_recheck_refuses_a_reply_older_than_the_pre_write_snapshot() -
 
 
 # -- MCP tools -------------------------------------------------------------
+
+PATCH_MODULE = "patch_target_demo"
+
+SOURCE_V1 = """
+class Greeter:
+    def greet(self):
+        return "v1"
+
+    def leave(self):
+        return "bye"
+"""
+
+SOURCE_V2 = """
+class Greeter:
+    def greet(self):
+        return "v2"
+"""
+
+
+def install_live_module(tmp_path: Path, module: str, source: str) -> types.ModuleType:
+    """Register ``source`` as a real sys.modules entry with a real __file__."""
+    path = tmp_path / (module.replace(".", "/") + ".py")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+    live = types.ModuleType(module)
+    live.__file__ = str(path)
+    sys.modules[module] = live
+    exec(compile(source, str(path), "exec"), live.__dict__)
+    return live
+
+
+def live_greeter() -> object:
+    return sys.modules[PATCH_MODULE].Greeter()
+
+
+@pytest.fixture()
+def laptop_project(tmp_path: Path) -> Path:
+    install_live_module(tmp_path, PATCH_MODULE, SOURCE_V1)
+    return tmp_path
+
 
 @pytest.mark.anyio
 async def test_status_tool_reports_the_agent(debug_session: AgentDriver) -> None:
@@ -865,6 +907,184 @@ async def test_inspect_tool_bounds_a_huge_signature(
     assert len(response["signature"]) < 70_000
 
 
+@pytest.mark.anyio
+async def test_patch_reads_the_laptop_file(
+    debug_session: AgentDriver, laptop_project: Path
+) -> None:
+    (laptop_project / f"{PATCH_MODULE}.py").write_text(SOURCE_V2, encoding="utf-8")
+
+    response = await nt_mcp_server.nt_debug_patch(
+        path=f"{PATCH_MODULE}.py", project_root=str(laptop_project)
+    )
+
+    assert response["applied"] is True
+    assert response["module"] == PATCH_MODULE
+    assert str(laptop_project / f"{PATCH_MODULE}.py") == response["source_path"]
+    assert live_greeter().greet() == "v2"
+
+
+@pytest.mark.anyio
+async def test_patch_with_an_explicit_source_overrides_the_file(
+    debug_session: AgentDriver, laptop_project: Path
+) -> None:
+    response = await nt_mcp_server.nt_debug_patch(
+        path=f"{PATCH_MODULE}.py",
+        source=SOURCE_V2,
+        project_root=str(laptop_project),
+    )
+
+    assert response["applied"] is True
+    assert "source_path" not in response
+    assert live_greeter().greet() == "v2"
+
+
+@pytest.mark.anyio
+async def test_patch_rejects_a_path_outside_the_project(
+    debug_session: AgentDriver, laptop_project: Path
+) -> None:
+    response = await nt_mcp_server.nt_debug_patch(
+        path="../outside.py", project_root=str(laptop_project)
+    )
+
+    assert response["connected"] is True
+    assert response["state"] == "error"
+    assert response["error"] == "path_outside_project"
+    assert response["id"] is None
+    assert response["duration_ms"] == 0.0
+
+
+@pytest.mark.anyio
+async def test_patch_without_path_or_source_is_refused(
+    debug_session: AgentDriver,
+) -> None:
+    response = await nt_mcp_server.nt_debug_patch()
+
+    assert response["connected"] is True
+    assert response["error"] == "missing_source"
+
+
+@pytest.mark.anyio
+async def test_patch_requires_a_module_when_source_is_given(
+    debug_session: AgentDriver,
+) -> None:
+    response = await nt_mcp_server.nt_debug_patch(source=SOURCE_V2)
+
+    assert response["error"] == "missing_module"
+
+
+@pytest.mark.anyio
+async def test_patch_missing_file_is_reported(
+    debug_session: AgentDriver, laptop_project: Path
+) -> None:
+    response = await nt_mcp_server.nt_debug_patch(
+        path="not_there.py", project_root=str(laptop_project)
+    )
+
+    assert response["error"] == "file_not_found"
+    assert "not_there.py" in response["message"]
+
+
+@pytest.mark.anyio
+async def test_patch_source_one_byte_over_the_cap_is_refused(
+    debug_session: AgentDriver,
+) -> None:
+    response = await nt_mcp_server.nt_debug_patch(
+        source="x" * (512 * 1024 + 1), module="anything"
+    )
+
+    assert response["error"] == "source_too_large"
+    assert "512" in response["message"]
+
+
+@pytest.mark.anyio
+async def test_patch_source_at_the_cap_reaches_the_agent(
+    debug_session: AgentDriver,
+) -> None:
+    """A maximum-size source must not be re-refused by the request-size cap."""
+    source = "x" * (512 * 1024)
+
+    response = await nt_mcp_server.nt_debug_patch(
+        source=source, module="never_imported_module"
+    )
+
+    assert response.get("error") != "source_too_large"
+    assert response["error"] == "module_not_loaded", response
+
+
+@pytest.mark.anyio
+async def test_patch_syntax_error_is_an_error_envelope(
+    debug_session: AgentDriver,
+) -> None:
+    """A refused patch must not look successful to a client reading state/ok."""
+    response = await nt_mcp_server.nt_debug_patch(
+        source="def broken(", module=PATCH_MODULE
+    )
+
+    assert response["state"] == "error"
+    assert response["ok"] is False
+    assert response["error"] == "syntax_error"
+    assert response["applied"] is False
+    assert response["compile_ok"] is False
+    # The report fields survive the refusal.
+    assert response["classes"] == {}
+    assert response["module_names"] == {"added": [], "changed": []}
+    assert response["warnings"] == []
+    assert response["undo_depth"] == 0
+    assert response["module"] == PATCH_MODULE
+    assert "duration_ms" in response
+
+
+@pytest.mark.anyio
+async def test_patch_of_an_unloaded_module_is_an_error_envelope(
+    debug_session: AgentDriver,
+) -> None:
+    response = await nt_mcp_server.nt_debug_patch(
+        source=SOURCE_V2, module="never_imported_module"
+    )
+
+    assert response["state"] == "error"
+    assert response["ok"] is False
+    assert response["error"] == "module_not_loaded"
+    assert response["message"]
+    assert response["applied"] is False
+    assert response["compile_ok"] is False
+    assert response["classes"] == {}
+    assert "loaded_project_modules" in response
+
+
+@pytest.mark.anyio
+async def test_patch_escape_heavy_source_is_request_too_large(
+    debug_session: AgentDriver, laptop_project: Path
+) -> None:
+    """Source under the 512 KB cap can still overflow 640 KB once JSON-escaped."""
+    source = "#" + '"' * 400_000
+    assert len(source.encode("utf-8")) < 512 * 1024
+
+    response = await nt_mcp_server.nt_debug_patch(
+        source=source, module=PATCH_MODULE
+    )
+
+    assert response["error"] == "request_too_large", response
+    assert response["error"] not in {"invalid_request", "source_too_large"}
+    match = re.search(r"the request JSON is (\d+) bytes", response["message"])
+    assert match is not None, response["message"]
+    assert int(match.group(1)) > MAX_REQUEST_BYTES
+
+
+@pytest.mark.anyio
+async def test_patch_huge_failure_text_stays_under_the_ceiling(
+    debug_session: AgentDriver, laptop_project: Path
+) -> None:
+    response = await nt_mcp_server.nt_debug_patch(
+        source='raise ValueError("x" * 100_000)\n', module=PATCH_MODULE
+    )
+
+    assert response["truncated"] is True, response.keys()
+    assert len(json.dumps(response)) <= 60_000
+    assert response["error"].startswith("ValueError")
+    assert "x" in response["error"]
+
+
 def test_trimmer_bounds_an_oversized_inspect_signature() -> None:
     """``signature`` embeds default values verbatim; it must be halved too."""
     response = {
@@ -887,8 +1107,12 @@ def test_trimmer_keeps_short_error_codes_intact() -> None:
     response = {
         "state": "error",
         "error": "module_not_loaded",
-        "message": "module 'demo' is not loaded",
+        "message": "module 'patch_target_demo' is not loaded",
         "warnings": [f"warning {index} " + "w" * 200 for index in range(4000)],
+        "classes": {
+            f"C{index}": {"added": ["m"], "changed": [], "removed": []}
+            for index in range(2000)
+        },
     }
 
     trimmed = _trim_debug_response(response)
@@ -896,7 +1120,124 @@ def test_trimmer_keeps_short_error_codes_intact() -> None:
     assert len(json.dumps(trimmed)) <= 60_000
     assert trimmed["truncated"] is True
     assert trimmed["error"] == "module_not_loaded"
-    assert trimmed["message"] == "module 'demo' is not loaded"
+    assert trimmed["message"] == "module 'patch_target_demo' is not loaded"
+
+
+@pytest.mark.anyio
+async def test_patch_clips_member_and_module_name_lists(
+    debug_session: AgentDriver, laptop_project: Path
+) -> None:
+    methods = "".join(
+        f"    def m{index}(self):\n        return {index}\n\n" for index in range(150)
+    )
+    names = "".join(f"NAME_{index} = {index}\n" for index in range(150))
+
+    response = await nt_mcp_server.nt_debug_patch(
+        source=f"class Greeter:\n{methods}\n{names}",
+        module=PATCH_MODULE,
+        project_root=str(laptop_project),
+    )
+
+    assert response["applied"] is True
+    assert len(response["classes"]["Greeter"]["added"]) == 100
+    assert response["classes_truncated"] is True
+    assert len(response["module_names"]["added"]) == 100
+    assert response["module_names_truncated"] is True
+
+
+def many_class_source(version: int, methods: int = 0) -> str:
+    classes = []
+    for index in range(200):
+        body = (
+            "".join(
+                f"    def m{method}(self):\n        return {method + version}\n\n"
+                for method in range(methods)
+            )
+            or "    pass\n"
+        )
+        classes.append(f"class C{index}:\n{body}\n")
+    return "".join(classes)
+
+
+@pytest.mark.anyio
+async def test_patch_tool_bounds_many_classes(
+    debug_session: AgentDriver, tmp_path: Path
+) -> None:
+    module = "many_classes_demo"
+    # 200 classes x 50 members: the removed-name lists alone exceed the ceiling,
+    # with no rebinding work (removing members needs no guard or reference scan).
+    install_live_module(tmp_path, module, many_class_source(0, methods=50))
+
+    response = await nt_mcp_server.nt_debug_patch(
+        source=many_class_source(0), module=module, project_root=str(tmp_path)
+    )
+
+    assert response.get("applied") is True, response
+    assert len(json.dumps(response)) <= 60_000
+    assert response["truncated"] is True, response
+    assert response["classes_truncated"] is True, response
+
+
+@pytest.mark.anyio
+async def test_patch_uses_nt_project_root_when_the_argument_is_omitted(
+    debug_session: AgentDriver,
+    laptop_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (laptop_project / f"{PATCH_MODULE}.py").write_text(SOURCE_V2, encoding="utf-8")
+    monkeypatch.setenv("NT_PROJECT_ROOT", str(laptop_project))
+
+    response = await nt_mcp_server.nt_debug_patch(path=f"{PATCH_MODULE}.py")
+
+    assert response["applied"] is True
+    assert response["source_path"] == str(laptop_project / f"{PATCH_MODULE}.py")
+    assert live_greeter().greet() == "v2"
+
+
+@pytest.mark.anyio
+async def test_patch_derives_a_dotted_module_from_a_nested_path(
+    debug_session: AgentDriver, tmp_path: Path
+) -> None:
+    nested = "subsystems.swerve_drive"
+    install_live_module(tmp_path, nested, SOURCE_V1)
+
+    response = await nt_mcp_server.nt_debug_patch(
+        path="subsystems/swerve_drive.py", project_root=str(tmp_path)
+    )
+
+    assert response["module"] == nested
+    assert response["applied"] is True
+    assert sys.modules[nested].Greeter().greet() == "v1"
+
+
+@pytest.mark.anyio
+async def test_patch_dry_run_reports_without_applying(
+    debug_session: AgentDriver, laptop_project: Path
+) -> None:
+    response = await nt_mcp_server.nt_debug_patch(
+        path=f"{PATCH_MODULE}.py",
+        dry_run=True,
+        project_root=str(laptop_project),
+    )
+
+    assert response["compile_ok"] is True
+    assert response["applied"] is False
+    assert live_greeter().greet() == "v1"
+
+
+@pytest.mark.anyio
+async def test_revert_tool_restores_the_previous_bindings(
+    debug_session: AgentDriver, laptop_project: Path
+) -> None:
+    (laptop_project / f"{PATCH_MODULE}.py").write_text(SOURCE_V2, encoding="utf-8")
+    await nt_mcp_server.nt_debug_patch(
+        path=f"{PATCH_MODULE}.py", project_root=str(laptop_project)
+    )
+
+    second = await nt_mcp_server.nt_debug_revert(module=PATCH_MODULE)
+
+    assert second["modules"] == [PATCH_MODULE]
+    assert live_greeter().greet() == "v1"  # new instances use the restored class
 
 
 @pytest.mark.anyio
@@ -907,6 +1248,8 @@ async def test_debug_tools_refuse_when_disconnected() -> None:
         nt_mcp_server.nt_debug_run("1"),
         nt_mcp_server.nt_debug_inspect("robot"),
         nt_mcp_server.nt_debug_logs(),
+        nt_mcp_server.nt_debug_patch(source="x = 1", module="m"),
+        nt_mcp_server.nt_debug_revert(),
     )
 
     for response in responses:

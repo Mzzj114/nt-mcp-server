@@ -1,11 +1,5 @@
 # Live robot debug agent over NetworkTables — design
 
-> **Split (2026-11-30):** the in-memory patch engine (`nt_debug_patch` /
-> `nt_debug_revert`) is reviewed separately in a stacked PR. This document is
-> the combined design; the patch sections describe that companion change. The
-> channel core — `status`, `run`, `inspect`, `logs`, correlation, guards and
-> logs — lands first.
-
 Date: 2026-11-29 (revision 5: SSH fast-deploy split out as separate tooling)
 Status: approved — approach A; runtime errors from patched code are swallowed and
 reported by default, with `swallow=False` available

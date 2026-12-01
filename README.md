@@ -61,7 +61,7 @@ Verify the connection with `opencode mcp list`.
 
 ## Tools
 
-The server exposes 20 tools (17 live + 3 offline). Every live response includes a `connected` flag. Reads and writes have separate tools; four `nt_debug_*` tools talk to a robot-side agent instead of to topics (see [Live debug channel](#live-debug-channel)).
+The server exposes 22 tools (19 live + 3 offline). Every live response includes a `connected` flag. Reads and writes have separate tools; six `nt_debug_*` tools talk to a robot-side agent instead of to topics (see [Live debug channel](#live-debug-channel)).
 
 ### Live tools
 
@@ -80,10 +80,12 @@ The server exposes 20 tools (17 live + 3 offline). Every live response includes 
 | `nt_stop_subscription`  | Stop the subscription and free its resources.                                                                                                                                                                                                                             |
 | `nt_start_recording`    | Start an NDJSON recording and immediately return its `recording_id` and path for a human-controlled test window.                                                                                                                                                          |
 | `nt_stop_recording`     | Close a recording and return a compact receipt with timing, row count, topic names and truncation flags, without sample values.                                                                                                                                           |
-| `nt_debug_status`       | Probe the robot-side debug agent: version, robot class/module, driver-station mode, loop count, last loop time, token requirement. Token-exempt; call it first.                                                                                      |
+| `nt_debug_status`       | Probe the robot-side debug agent: version, robot class/module, driver-station mode, loop count, last loop time, token requirement and patch undo depth. Token-exempt; call it first.                                                                                      |
 | `nt_debug_run`          | Execute Python in the agent's persistent namespace. Returns `result_repr`, captured `stdout`/`stderr`, `exception` and optionally drained `logs`. Replaces hand-written command topics.                                                                                   |
 | `nt_debug_inspect`      | Describe a live object in that namespace: `repr`, qualified type, and for callables signature and doc; `members=True` also lists public attribute names.                                                                                                                 |
 | `nt_debug_logs`         | Read the agent's ring of captured output and swallowed exceptions. `since` is a sequence cursor; `clear=True` empties the whole ring, including records that `limit` did not return.                                                                                     |
+| `nt_debug_patch`        | Read edited module source from the laptop project (or take `source`) and rebind the live module's classes in memory. `dry_run=True` reports the change without applying it.                                                                                               |
+| `nt_debug_revert`       | Restore the bindings captured by the most recent patch for a module (default: the most recently patched one).                                                                                                                                                             |
 
 Live sampling, subscriptions, recordings and recording queries share `prefixes`, exact `topics`, `regex` and `wildcard` selectors. Entries within a list are ORed; different selector kinds are ANDed. At least one selector is required for inline sampling, subscriptions and queries; `nt_start_recording` with no selectors captures every topic. A bare `prefixes=["/"]` is allowed for recordings, but refused for inline sampling and recording queries unless another selector narrows it.
 
@@ -91,7 +93,7 @@ Live sampling, subscriptions, recordings and recording queries share `prefixes`,
 
 ### Live debug channel
 
-Four tools drive a small agent on the robot. The agent is one file, `debug_agent.py`, vendored into the robot project root and deployed like any other source file:
+Six tools drive a small agent on the robot. The agent is one file, `debug_agent.py`, vendored into the robot project root and deployed like any other source file:
 
 ```powershell
 uv run nt-debug-install --project <robot project>
@@ -113,17 +115,21 @@ self.debug.periodic()
 
 Deploy normally (`python -m robotpy deploy`). `nt-debug-install --check` exits non-zero when the project copy drifts from the shipped agent.
 
-The debug loop is four steps:
+The debug loop is five steps:
 
 1. **Deploy.** Vendor the agent, wire it into `robot.py`, and deploy. The agent answers on `/Debug/*`, reports the request it is handling on `/Debug/ActiveRequest`, and advances `/Debug/Beat` every loop.
 2. **Observe.** `nt_debug_status` confirms the agent is present, reports the robot class/module and loop count, and says whether the other debug tools need a token.
-3. **Verify.** `nt_debug_run(code="robot.driver.value")` executes code and returns a structured result; `nt_debug_logs` shows exceptions the runtime guard swallowed in robot code. `nt_debug_inspect` confirms an object or method before you call it. `nt_debug_run` replaces writing a command to `/Debug/Cmd` by hand: you get the result, output and exception in one response instead of adding a one-shot command topic to the robot.
-4. **Edit, redeploy.** The channel changes nothing on disk, so make the permanent edit on the laptop and deploy normally. Restarting the process resets every in-memory effect.
+3. **Patch.** Edit the file on the laptop, then call `nt_debug_patch(path="subsystems/swerve_drive.py", project_root=<robot project>)`; use `dry_run=True` first to see the added/changed/removed report without touching live code. The agent compiles the source and rebinds the live classes in memory. Nothing is written to the roboRIO or to the laptop file.
+4. **Verify.** `nt_debug_run(code="robot.driver.value")` executes code and returns a structured result; `nt_debug_logs` shows exceptions the runtime guard swallowed in patched code. `nt_debug_inspect` confirms an object or method before you call it. `nt_debug_run` replaces writing a command to `/Debug/Cmd` by hand: you get the result, output and exception in one response instead of adding a one-shot command topic to the robot.
+5. **Stop, edit, redeploy.** `nt_debug_revert` undoes the last patch; make the permanent edit and deploy. Patches live only in the running process, so a restart or redeploy returns to the deployed code.
 
 Limits to keep in mind:
 
+- **In-memory only.** A patch is applied to the running process, not written to the roboRIO's filesystem or to the laptop file. Patches die with the process, `__init__` changes do not apply to existing instances, module-level side effects re-run when a patch loads, removed methods stay on the class, and bound callbacks captured before the patch (for example `addPeriodic(...)` registrations) keep the old code — the patch response warns when it finds them.
+- **Zero-argument `super()` in patched code.** The copied method keeps the discarded class in its `__class__` cell, so `super()` resolves against a foreign class. Write `super(CurrentClass, self)` instead.
+- **The runtime guard is call-time only.** An `async def` or generator patched at module level or as a class method raises on await/iteration, outside the swallow contract; that exception reaches the robot loop.
 - **`nt_debug_inspect` has no timeout.** It resolves and `repr`s live objects on the robot loop thread, so a blocking `__repr__` or `__getattr__` stalls the loop. Inspect plain data first.
-- **A frozen `Beat` is inconclusive.** Executing a request blocks the same thread that advances `/Debug/Beat`, so `loop_stalled` (the historical code name) can also mean a long op. A retained `/Debug/ActiveRequest` that names your request proves handling began — not that it will finish or that it is still executing; the failure reports the boolean `request_started` and never echoes the marker's raw value. A different or absent marker (older agents) is only an observation. A retained `/Debug/Resp` matching the id is completion; `request_started` only proves entry, `nt_debug_status` measures loop liveness (not a specific request) and logs are only clues. Do not resend a `run` merely because a wait expired, and restart only after confirming the loop is stuck.
+- **A frozen `Beat` is inconclusive.** Executing a request blocks the same thread that advances `/Debug/Beat`, so `loop_stalled` (the historical code name) can also mean a long op. A retained `/Debug/ActiveRequest` that names your request proves handling began — not that it will finish or that it is still executing; the failure reports the boolean `request_started` and never echoes the marker's raw value. A different or absent marker (older agents) is only an observation. A retained `/Debug/Resp` matching the id is completion; `request_started` only proves entry, `nt_debug_status` measures loop liveness (not a specific request) and logs are only clues. Do not resend a `run`, `patch` or `revert` merely because a wait expired, and restart only after confirming the loop is stuck.
 
 ### Read value metadata
 

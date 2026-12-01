@@ -1486,6 +1486,17 @@ def nt_query_recording(
 
 # -- robot-side debug agent ------------------------------------------------
 
+# The tool accepts source up to 512 KiB of source bytes. The client's request
+# ceiling is 640 KiB on the wire, and JSON escaping can inflate escape-heavy
+# source (quotes, backslashes, control characters, non-ASCII) several times
+# over, so this check names the source limit rather than promising the request
+# will fit; the transport reports ``request_too_large`` when it does not.
+_DEBUG_SOURCE_LIMIT = 512 * 1024
+
+# Longest name list reported per class or module after a patch; a 512 KiB source
+# can otherwise name thousands of members and overflow the response ceiling.
+_DEBUG_NAME_LIMIT = 100
+
 DebugTimeout = Annotated[
     float,
     Field(
@@ -1518,6 +1529,41 @@ StatusTimeout = Annotated[
 ]
 
 
+def _debug_error(op: str, code: str, message: str) -> dict:
+    """Shape a debugging-tool refusal like a DebugClient failure."""
+    return {
+        "connected": True,
+        "op": op,
+        "id": None,
+        "state": "error",
+        "error": code,
+        "message": message,
+        "duration_ms": 0.0,
+    }
+
+
+def _debug_source_path(root: str, path: str) -> tuple[str | None, str | None]:
+    """Resolve ``path`` under ``root``; return an error when it escapes."""
+    root_abs = os.path.realpath(os.path.abspath(root))
+    candidate = os.path.realpath(os.path.join(root_abs, path))
+    try:
+        inside = os.path.commonpath([root_abs, candidate]) == root_abs
+    except ValueError:  # different drives on Windows
+        inside = False
+    if not inside:
+        return None, (
+            f"{path!r} resolves outside the project root {root_abs!r}; "
+            "nt_debug_patch only reads files inside the project"
+        )
+    return candidate, None
+
+
+def _debug_module_name(relative_path: str) -> str:
+    """``subsystems/swerve_drive.py`` → ``subsystems.swerve_drive``."""
+    base, _ = os.path.splitext(relative_path)
+    return base.replace("\\", ".").replace("/", ".")
+
+
 def _bounded_log_records(response: dict, key: str) -> tuple[dict, bool]:
     """Clip ``response[key]``'s records to the character ceiling, newest first.
 
@@ -1533,6 +1579,38 @@ def _bounded_log_records(response: dict, key: str) -> tuple[dict, bool]:
     response = enforce_max_chars(response, key, _MAX_RESPONSE_CHARS)
     response[key] = list(reversed(response[key]))
     return response, len(response[key]) < len(records)
+
+
+def _clip_names(names: Any) -> bool:
+    """Trim a name list in place to ``_DEBUG_NAME_LIMIT``; True when trimmed."""
+    if not isinstance(names, list) or len(names) <= _DEBUG_NAME_LIMIT:
+        return False
+    del names[_DEBUG_NAME_LIMIT:]
+    return True
+
+
+def _bounded_patch_report(response: dict) -> dict:
+    """Clip a patch report's name lists and flag whatever was dropped."""
+    classes_truncated = False
+    classes = response.get("classes")
+    if isinstance(classes, dict):
+        for members in classes.values():
+            if not isinstance(members, dict):
+                continue
+            for key in ("added", "changed", "removed"):
+                if _clip_names(members.get(key)):
+                    classes_truncated = True
+    if classes_truncated:
+        response["classes_truncated"] = True
+    module_names_truncated = False
+    module_names = response.get("module_names")
+    if isinstance(module_names, dict):
+        for key in ("added", "changed"):
+            if _clip_names(module_names.get(key)):
+                module_names_truncated = True
+    if module_names_truncated:
+        response["module_names_truncated"] = True
+    return response
 
 
 # Serialized characters kept free for drained log records in a run reply, so
@@ -1638,6 +1716,37 @@ def _trim_debug_fields(response: dict, touched: set[str]) -> bool:
             response[key] = value[: len(value) // 2]
             touched.add(key)
             changed = True
+    classes = response.get("classes")
+    if isinstance(classes, dict) and classes:
+        names = list(classes)
+        if len(names) > 1:
+            # Many small classes are bounded by their own names: drop entries
+            # before blanking the reports that survive.
+            response["classes"] = {
+                name: classes[name] for name in names[: len(names) // 2]
+            }
+            touched.add("classes")
+            changed = True
+        else:
+            members = classes[names[0]]
+            trimmed = False
+            if isinstance(members, dict):
+                for key in ("added", "changed", "removed"):
+                    value, hit = _shrink_string_list(members.get(key))
+                    if hit:
+                        members[key] = value
+                        trimmed = True
+            if trimmed:
+                touched.add("classes")
+                changed = True
+    module_names = response.get("module_names")
+    if isinstance(module_names, dict):
+        for key in ("added", "changed"):
+            value, hit = _shrink_string_list(module_names.get(key))
+            if hit:
+                module_names[key] = value
+                touched.add("module_names")
+                changed = True
     return changed
 
 
@@ -1647,9 +1756,10 @@ def _trim_debug_response(
     """Hold a debug reply under the server-wide serialized ceiling.
 
     Debug replies are not row-shaped: their size can sit in one 8 KB stdout
-    string, a traceback, a sorted member list, or warnings. When over
-    ``ceiling``, halve the known text-bearing fields in a fixed order until the
-    reply fits: strings shrink toward "" and name lists toward []. Anything shortened
+    string, a traceback, a sorted member list, warnings, or thousands of class
+    entries. When over ``ceiling``, halve the known text-bearing fields in a
+    fixed order until the reply fits: strings shrink toward "", name lists
+    toward [], and the class map toward its first entry. Anything shortened
     sets top-level ``truncated``; the field flags stay truthful because they
     are set only when their own field was shortened. Odd shapes are inspected,
     never indexed, so the pass cannot raise; each pass strictly shrinks a
@@ -1661,6 +1771,10 @@ def _trim_debug_response(
             response["truncated"] = True
             if "logs" in touched:
                 response["logs_truncated"] = True
+            if "classes" in touched:
+                response["classes_truncated"] = True
+            if "module_names" in touched:
+                response["module_names_truncated"] = True
         size = _serialized_size(response)
         if size is None or size <= ceiling:
             return response
@@ -1717,7 +1831,7 @@ async def nt_debug_status(timeout_seconds: StatusTimeout = 2.0) -> dict:
 
     Reports the agent version, Python version, robot class/module, driver
     station mode and enabled flag, loop count, uptime, last loop time, agent
-    config. This is a liveness probe,
+    config and how deep the patch undo history is. This is a liveness probe,
     not a watchdog, and it does not prove a specific request ran: it does not
     claim ``loop_stalled`` itself — that diagnosis comes from the ops that
     wait for a reply. A large ``namespace_keys`` list is shortened to keep the
@@ -1776,7 +1890,7 @@ async def nt_debug_run(
     """Execute Python on the robot and return the outcome as structured data.
 
     Use this instead of publishing command topics: to read live state
-    (``robot.driver.value``), call a subsystem method, or verify a change
+    (``robot.driver.value``), call a subsystem method, or verify a patch
     without redeploying. Code runs in the agent's persistent namespace, seeded
     with ``robot``, ``wpilib``, ``commands2``, ``ntcore``, ``math``, ``time``
     and the project's already-loaded top-level modules; anything else must be
@@ -1852,7 +1966,7 @@ async def nt_debug_inspect(
     ] = False,
     timeout_seconds: DebugTimeout = 5.0,
 ) -> dict:
-    """Describe a live robot object before you call it.
+    """Describe a live robot object before you call or patch it.
 
     ``target`` is resolved in the same namespace ``nt_debug_run`` uses, so
     ``robot``, ``robot.driver`` and ``math.sqrt`` are valid. Returns ``repr``,
@@ -1924,8 +2038,8 @@ async def nt_debug_logs(
 
     Two producers write here: output captured by ``nt_debug_run`` (``stdout``
     and ``stderr`` records) and exceptions the runtime guard swallowed in
-    guarded robot callbacks. This is where a crash that did
-    not kill the robot surfaces, so check it after guarded code misbehaves. Each
+    patched methods and robot loop callbacks. This is where a crash that did
+    not kill the robot surfaces, so check it after a patch misbehaves. Each
     record carries ``seq``, ``kind``, ``text`` and ``count``; repeated
     identical tracebacks coalesce into one record with an incrementing
     ``count`` rather than flooding the ring.
@@ -1954,6 +2068,229 @@ async def nt_debug_logs(
         timeout=timeout_seconds,
     )
     response, _ = _bounded_log_records(response, "records")
+    return _trim_debug_response(response)
+
+
+@mcp.tool(
+    annotations={
+        "title": "Patch Live Robot Module Source",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+)
+async def nt_debug_patch(
+    path: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=2048,
+            description=(
+                "Project-relative Python file to read, such as "
+                "subsystems/swerve_drive.py; refused if it resolves outside "
+                "project_root. Also names the module when module is omitted."
+            ),
+        ),
+    ] = None,
+    source: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Full replacement module source; overrides the file read. "
+                "Capped at 512 KB. When used without path, module is required."
+            )
+        ),
+    ] = None,
+    module: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=256,
+            description=(
+                "Already-imported module name to patch, such as "
+                "subsystems.swerve_drive; omitted derives it from path."
+            ),
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description=(
+                "True compiles and diffs the source without changing live "
+                "bindings; False applies the patch in memory."
+            )
+        ),
+    ] = False,
+    rebind: Annotated[
+        bool,
+        Field(
+            description=(
+                "True rebinds the module's live classes to the new members; "
+                "False only reports what would change."
+            )
+        ),
+    ] = True,
+    project_root: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=2048,
+            description=(
+                "Directory that path is relative to; defaults to "
+                "NT_PROJECT_ROOT, then the MCP server's working directory."
+            ),
+        ),
+    ] = None,
+    timeout_seconds: DebugTimeout = 10.0,
+) -> dict:
+    """Push edited module source to the robot and apply it to live classes.
+
+    The fast path for "the file on my laptop is right, the robot is running the
+    old code": the file is read from ``<project_root>/<path>`` (so the laptop
+    and the robot agree) and sent to the agent, which compiles it and rebinds
+    the live module's classes in memory. Nothing is written to disk and nothing
+    is deployed; the next real deploy replaces the patch. Use
+    ``nt_debug_run``/``nt_debug_logs`` to verify, and ``nt_debug_revert`` to
+    undo.
+
+    ``module`` defaults to the path with the extension stripped and separators
+    turned into dots (``subsystems/swerve_drive.py`` → ``subsystems.swerve_drive``);
+    the module must already be imported on the robot. ``dry_run=True`` compiles
+    and reports without applying; ``rebind=False`` updates module-level names
+    and only reports class changes. The response lists added/changed/removed
+    members per class, revision and undo depth, plus warnings such as
+    bound-method references that keep the old implementation. A nested class is
+    reported as ``Outer.Inner`` and is patched in place, so its identity is
+    preserved like a module-level class. Each name list is
+    clipped to 100 entries: ``classes_truncated`` and
+    ``module_names_truncated`` report that a list was shortened. The whole
+    reply is held under 60,000 serialized characters; any further shortening
+    (long warnings, many classes) sets ``truncated``.
+
+    Refusals before anything is sent: ``missing_source`` (neither path nor
+    source), ``missing_module`` (source without path or module),
+    ``path_outside_project``, ``file_not_found``, ``file_read_failed`` and
+    ``source_too_large`` (512 KB of source bytes). The tool accepts source up
+    to 512 KB, but the JSON-encoded request must stay under 640 KB: escape-heavy
+    source (quotes, backslashes, control characters, non-ASCII) can hit the
+    transport ceiling first and is reported as ``request_too_large``. Agent-side
+    failures: ``syntax_error``, ``module_not_loaded``, ``unauthorized``, and
+    the transport diagnoses.
+    """
+    if not manager.is_connected():
+        return {"connected": False, "error": "NT server disconnected"}
+    if path is None and source is None:
+        return _debug_error(
+            "patch",
+            "missing_source",
+            "provide 'source' or a 'path' to the module file",
+        )
+    root = project_root or os.environ.get("NT_PROJECT_ROOT") or os.getcwd()
+    resolved: str | None = None
+    if path is not None:
+        resolved, outside = _debug_source_path(root, path)
+        if outside is not None:
+            return _debug_error("patch", "path_outside_project", outside)
+    if module is None:
+        if resolved is None:
+            return _debug_error(
+                "patch",
+                "missing_module",
+                "provide 'module' when 'source' is used without a 'path'",
+            )
+        root_abs = os.path.realpath(os.path.abspath(root))
+        module = _debug_module_name(os.path.relpath(resolved, root_abs))
+    from_file = source is None
+    if from_file:
+        assert resolved is not None
+        if not os.path.isfile(resolved):
+            return _debug_error(
+                "patch", "file_not_found", f"{resolved!r} is not a file"
+            )
+        try:
+            # utf-8-sig matches how Python imports a source file: a Windows
+            # BOM is stripped instead of becoming an invalid source character.
+            with open(resolved, "r", encoding="utf-8-sig") as handle:
+                source = handle.read()
+        except OSError as exc:
+            return _debug_error(
+                "patch", "file_read_failed", f"cannot read {resolved!r}: {exc}"
+            )
+    assert source is not None
+    try:
+        size = len(source.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        return _debug_error(
+            "patch", "invalid_source", f"the source is not UTF-8 text: {exc}"
+        )
+    if size > _DEBUG_SOURCE_LIMIT:
+        return _debug_error(
+            "patch",
+            "source_too_large",
+            f"the source is {size} bytes; the limit is "
+            f"{_DEBUG_SOURCE_LIMIT // 1024} KB ({_DEBUG_SOURCE_LIMIT} bytes)",
+        )
+    response = await DebugClient(manager).request(
+        "patch",
+        {
+            "module": module,
+            "source": source,
+            "dry_run": dry_run,
+            "rebind": rebind,
+        },
+        timeout=timeout_seconds,
+    )
+    if from_file:
+        # Say which laptop file produced the patch, so a stale edit is obvious.
+        response["source_path"] = resolved
+    return _trim_debug_response(_bounded_patch_report(response))
+
+
+@mcp.tool(
+    annotations={
+        "title": "Revert a Live Robot Patch",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+)
+async def nt_debug_revert(
+    module: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=256,
+            description=(
+                "Module whose last patch should be undone; omitted reverts the "
+                "most recently patched module."
+            ),
+        ),
+    ] = None,
+    timeout_seconds: DebugTimeout = 5.0,
+) -> dict:
+    """Restore the in-memory bindings captured by the most recent patch.
+
+    Call this when a patch made things worse or the experiment is over. One
+    call undoes one patch for the selected module (default: the module patched
+    most recently); ``undo_depth`` reports how many patches remain. Class
+    attributes and module-level names both come back, including deleting names
+    the patch added; existing instances pick up the restored methods, except
+    references that captured the patched bound method earlier. The laptop file
+    is untouched — re-patch or redeploy to move forward again.
+
+    ``modules`` lists what was restored; an empty list with ``undo_depth``
+    means there was nothing to undo. ``module_not_loaded`` reports a module
+    that has left ``sys.modules``; transport failures carry their usual
+    ``error`` codes.
+    """
+    if not manager.is_connected():
+        return {"connected": False, "error": "NT server disconnected"}
+    args = {} if module is None else {"module": module}
+    response = await DebugClient(manager).request(
+        "revert", args, timeout=timeout_seconds
+    )
     return _trim_debug_response(response)
 
 
