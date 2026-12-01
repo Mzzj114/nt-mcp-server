@@ -20,6 +20,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from .nt_manager import NTConnectError, NTManager
+from .nt_debug import DebugClient
 from .nt_types import TopicSelector, enforce_max_chars, summarize
 from . import nt_recorder
 
@@ -1481,6 +1482,479 @@ def nt_query_recording(
         output,
         max_rows,
     )
+
+
+# -- robot-side debug agent ------------------------------------------------
+
+DebugTimeout = Annotated[
+    float,
+    Field(
+        gt=0,
+        le=60,
+        allow_inf_nan=False,
+        description=(
+            "Maximum seconds to wait for the robot agent's reply, up to 60. "
+            "A miss is diagnosed, not dropped: agent_not_installed (no agent), "
+            "loop_stalled (inconclusive: equal Beat snapshots and no matching "
+            "ActiveRequest) or still_running (a matching ActiveRequest proves "
+            "entry, or Beat changed; neither proves completion). A retained "
+            "Resp reply with this id is completion. Check before repeating a "
+            "side-effecting request."
+        ),
+    ),
+]
+StatusTimeout = Annotated[
+    float,
+    Field(
+        gt=0,
+        le=60,
+        allow_inf_nan=False,
+        description=(
+            "Maximum seconds for this liveness probe, up to 60. An absent "
+            "agent is agent_not_installed; an agent that publishes Beat but "
+            "does not answer is a plain timeout, not loop_stalled."
+        ),
+    ),
+]
+
+
+def _bounded_log_records(response: dict, key: str) -> tuple[dict, bool]:
+    """Clip ``response[key]``'s records to the character ceiling, newest first.
+
+    ``enforce_max_chars`` keeps rows in list order and drops the tail, so the
+    list is handed over newest-first and reversed back afterwards: the records
+    that survive are the most recent ones, and they stay in chronological
+    order. Returns the bounded response and whether any record was dropped.
+    """
+    records = response.get(key)
+    if not isinstance(records, list) or not records:
+        return response, False
+    response[key] = list(reversed(records))
+    response = enforce_max_chars(response, key, _MAX_RESPONSE_CHARS)
+    response[key] = list(reversed(response[key]))
+    return response, len(response[key]) < len(records)
+
+
+# Serialized characters kept free for drained log records in a run reply, so
+# an 8 KB stdout cannot starve the log list of its whole budget.
+_DEBUG_LOG_BUDGET = 20_000
+
+# Debug replies carry text and name lists, not sample rows. These are the
+# fields the generic trimmer halves, in this order, when a reply is over the
+# server-wide ceiling (each pass halves every candidate once).
+_DEBUG_TEXT_FIELDS = (
+    "result_repr",
+    "stdout",
+    "stderr",
+    "repr",
+    "doc",
+    "signature",
+)
+
+# ``error`` is a short machine-readable code and ``message``/``hint`` are often
+# short too, so they are never halved by the generic pass: fragmenting
+# ``module_not_loaded`` into ``module_n`` would break the contract the code
+# exists for. Only genuinely long values (a module-body exception can be 100 KB)
+# are shortened, down to this threshold, in a dedicated pass.
+_DEBUG_LONG_TEXT_FIELDS = ("error", "message", "hint")
+_DEBUG_LONG_TEXT_THRESHOLD = 512
+_DEBUG_NAME_LISTS = (
+    "warnings",
+    "members",
+    "namespace_keys",
+    "loaded_project_modules",
+)
+
+
+def _serialized_size(response: dict) -> int | None:
+    """Serialized length of ``response``, or None when it cannot be measured."""
+    try:
+        return len(json.dumps(response))
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def _halve_text(value: Any) -> tuple[Any, bool]:
+    """Halve a string; returns ``(new_value, changed)``."""
+    if isinstance(value, str) and value:
+        return value[: len(value) // 2], True
+    return value, False
+
+
+def _shrink_string_list(items: Any) -> tuple[Any, bool]:
+    """Halve a name list, or a lone long name; returns ``(new, changed)``."""
+    if not isinstance(items, list) or not items:
+        return items, False
+    if len(items) > 1:
+        return items[: len(items) // 2], True
+    value, changed = _halve_text(items[0])
+    if changed and len(value) > 64:
+        return [value], True
+    return [], True
+
+
+def _trim_debug_fields(response: dict, touched: set[str]) -> bool:
+    """One halving pass over the known text-bearing debug fields."""
+    changed = False
+    for key in _DEBUG_TEXT_FIELDS:
+        value, hit = _halve_text(response.get(key))
+        if hit:
+            response[key] = value
+            touched.add(key)
+            changed = True
+    exception = response.get("exception")
+    if isinstance(exception, dict):
+        value, hit = _halve_text(exception.get("traceback"))
+        if hit:
+            exception["traceback"] = value
+            touched.add("exception")
+            changed = True
+    value, hit = _halve_text(response.get("traceback"))
+    if hit:
+        response["traceback"] = value
+        touched.add("traceback")
+        changed = True
+    for key in ("records", "logs"):
+        items = response.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            value, hit = _halve_text(item.get("text"))
+            if hit:
+                item["text"] = value
+                touched.add(key)
+                changed = True
+    for key in _DEBUG_NAME_LISTS:
+        value, hit = _shrink_string_list(response.get(key))
+        if hit:
+            response[key] = value
+            touched.add(key)
+            changed = True
+    for key in _DEBUG_LONG_TEXT_FIELDS:
+        value = response.get(key)
+        if isinstance(value, str) and len(value) > _DEBUG_LONG_TEXT_THRESHOLD:
+            response[key] = value[: len(value) // 2]
+            touched.add(key)
+            changed = True
+    return changed
+
+
+def _trim_debug_response(
+    response: dict, *, ceiling: int = _MAX_RESPONSE_CHARS
+) -> dict:
+    """Hold a debug reply under the server-wide serialized ceiling.
+
+    Debug replies are not row-shaped: their size can sit in one 8 KB stdout
+    string, a traceback, a sorted member list, or warnings. When over
+    ``ceiling``, halve the known text-bearing fields in a fixed order until the
+    reply fits: strings shrink toward "" and name lists toward []. Anything shortened
+    sets top-level ``truncated``; the field flags stay truthful because they
+    are set only when their own field was shortened. Odd shapes are inspected,
+    never indexed, so the pass cannot raise; each pass strictly shrinks a
+    bounded value, so it always terminates.
+    """
+    touched: set[str] = set()
+    while True:
+        if touched:
+            response["truncated"] = True
+            if "logs" in touched:
+                response["logs_truncated"] = True
+        size = _serialized_size(response)
+        if size is None or size <= ceiling:
+            return response
+        if not _trim_debug_fields(response, touched):
+            return response
+
+
+def _bound_run_response(response: dict) -> dict:
+    """Bound a run reply without sacrificing the newest drained log records.
+
+    A run reply can carry three 8 KB strings *and* the drained log ring. Trim
+    the non-log part first (leaving a log budget), then let the row-aware log
+    bound spend that budget newest-first, then apply the generic ceiling as the
+    final backstop. Trimming everything at once would let an escaped stdout
+    consume the whole ceiling and squeeze every log record out.
+    """
+    if "logs" not in response:
+        return _trim_debug_response(response)
+    size = _serialized_size(response)
+    if size is not None and size <= _MAX_RESPONSE_CHARS:
+        return response
+    logs = response.pop("logs")
+    ceiling = _MAX_RESPONSE_CHARS
+    if logs:
+        ceiling -= _DEBUG_LOG_BUDGET
+    response = _trim_debug_response(response, ceiling=ceiling)
+    response["logs"] = logs
+    response, dropped = _bounded_log_records(response, "logs")
+    if dropped:
+        response["logs_truncated"] = True
+    return _trim_debug_response(response)
+
+
+@mcp.tool(
+    annotations={
+        "title": "Robot Debug Agent Status",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    }
+)
+async def nt_debug_status(timeout_seconds: StatusTimeout = 2.0) -> dict:
+    """Check whether the robot's debug agent is installed, reachable and looping.
+
+    Call this first when any ``nt_debug_*`` tool fails, and before running code
+    on a robot you have not just deployed. It is the only token-exempt debug
+    op, so its answer separates failures that otherwise look alike:
+    ``agent_not_installed`` means no ``/Debug/Beat`` (add ``DebugAgent`` to
+    robot.py or enable it, then redeploy); ``token_required: true`` means the
+    other debug tools need ``NT_DEBUG_TOKEN`` in the MCP server's environment;
+    ``timeout`` with ``Beat`` present means the agent is alive but did not
+    answer this probe (inspect robot stderr and ``/Debug/Resp``).
+
+    Reports the agent version, Python version, robot class/module, driver
+    station mode and enabled flag, loop count, uptime, last loop time, agent
+    config. This is a liveness probe,
+    not a watchdog, and it does not prove a specific request ran: it does not
+    claim ``loop_stalled`` itself — that diagnosis comes from the ops that
+    wait for a reply. A large ``namespace_keys`` list is shortened to keep the
+    reply under 60,000 serialized characters, and ``truncated`` then reports
+    it.
+    """
+    if not manager.is_connected():
+        return {"connected": False, "error": "NT server disconnected"}
+    return _trim_debug_response(
+        await DebugClient(manager).status(timeout=timeout_seconds)
+    )
+
+
+@mcp.tool(
+    annotations={
+        "title": "Run Python on the Robot",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+)
+async def nt_debug_run(
+    code: Annotated[
+        str,
+        Field(
+            min_length=1,
+            description=(
+                "Python source to execute in the agent's persistent namespace. "
+                "An expression returns its repr; statements run for effect. "
+                "The whole request must stay under the 640 KB request limit."
+            ),
+        ),
+    ],
+    mode: Annotated[
+        Literal["auto", "eval", "exec"],
+        Field(
+            description=(
+                "auto tries expression first and falls back to statements; "
+                "eval requires an expression; exec requires statements."
+            )
+        ),
+    ] = "auto",
+    timeout_seconds: DebugTimeout = 10.0,
+    clear_logs: Annotated[
+        bool,
+        Field(
+            description=(
+                "True drains log records collected since the last drain into "
+                "this response's logs, leaving this run's own output readable "
+                "via nt_debug_logs; False leaves the ring untouched."
+            )
+        ),
+    ] = True,
+) -> dict:
+    """Execute Python on the robot and return the outcome as structured data.
+
+    Use this instead of publishing command topics: to read live state
+    (``robot.driver.value``), call a subsystem method, or verify a change
+    without redeploying. Code runs in the agent's persistent namespace, seeded
+    with ``robot``, ``wpilib``, ``commands2``, ``ntcore``, ``math``, ``time``
+    and the project's already-loaded top-level modules; anything else must be
+    imported by the code itself.
+
+    Response: ``result_repr``, ``stdout``, ``stderr``, ``exception``
+    (``type``/``message``/``traceback``), ``truncated`` and ``logs``. Exceptions
+    are reported, not raised into the robot loop, so a failing command does not
+    stop the robot; result/stdout/stderr are each clipped to 8 KB, and the
+    whole response is held under 60,000 serialized characters.
+    ``clear_logs`` is a convenience: it returns records accumulated before this
+    call (an earlier run's print output, swallowed tracebacks) and empties the
+    ring, while this run's own output stays readable through ``nt_debug_logs``.
+    When those drained records have to be clipped, ``truncated`` becomes true
+    and ``logs_truncated`` marks the log list specifically (``truncated`` alone
+    can also mean result/stdout/stderr were clipped).
+
+    Failure ``error`` values describe the transport, not your code:
+    ``agent_not_installed``, ``loop_stalled`` (equal ``Beat`` snapshots without
+    a matching ``/Debug/ActiveRequest``; the cause is inconclusive),
+    ``still_running`` (a matching marker shows handling began, or the ``Beat``
+    snapshot changed without a matching reply), ``unauthorized`` (missing or
+    wrong ``NT_DEBUG_TOKEN``), ``busy`` (another request is still executing),
+    ``not_connected`` (only in a connect/disconnect race; a call made while
+    disconnected returns ``connected: false`` instead), and ``invalid_response`` (a
+    retained ``/Debug/Resp`` value was not a JSON object — a protocol fault;
+    that failure carries no ``hint`` or ``beat_*`` fields, so do not require
+    them). ``request_started`` is true only when the retained marker named this
+    exact request; it proves handling began, not completion. A timeout never
+    means the request did not run: a retained ``Resp`` matching the id is
+    completion, ``request_started`` only proves entry, ``nt_debug_status``
+    measures loop liveness (not a specific request) and logs are supporting
+    clues. Check those before repeating this potentially side-effecting call.
+    """
+    if not manager.is_connected():
+        return {"connected": False, "error": "NT server disconnected"}
+    response = await DebugClient(manager).request(
+        "run",
+        {"code": code, "mode": mode, "clear_logs": clear_logs},
+        timeout=timeout_seconds,
+    )
+    return _bound_run_response(response)
+
+
+@mcp.tool(
+    annotations={
+        "title": "Inspect a Live Robot Object",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    }
+)
+async def nt_debug_inspect(
+    target: Annotated[
+        str,
+        Field(
+            min_length=1,
+            description=(
+                "Dotted path resolved in the nt_debug_run namespace, such as "
+                "robot, robot.driver, math.sqrt, or a loaded project module."
+            ),
+        ),
+    ],
+    members: Annotated[
+        bool,
+        Field(
+            description=(
+                "True lists the object's public attribute names; False returns "
+                "only its repr/type and, for callables, signature and doc."
+            )
+        ),
+    ] = False,
+    timeout_seconds: DebugTimeout = 5.0,
+) -> dict:
+    """Describe a live robot object before you call it.
+
+    ``target`` is resolved in the same namespace ``nt_debug_run`` uses, so
+    ``robot``, ``robot.driver`` and ``math.sqrt`` are valid. Returns ``repr``,
+    the fully qualified ``type``, and for callables the ``signature`` and
+    ``doc``; with ``members=True`` also the sorted public attribute names
+    (names only, never values). Use it to confirm a method exists with the
+    signature you expect instead of guessing at a real robot API.
+
+    An unresolvable path is ``unknown_target`` with a message naming the
+    part that failed. Timing out is a transport failure (``loop_stalled``,
+    ``still_running``, ``agent_not_installed``), not a missing target. The
+    whole reply is held under 60,000 serialized characters: a huge ``members``
+    list or docstring is shortened and ``truncated`` becomes true.
+    """
+    if not manager.is_connected():
+        return {"connected": False, "error": "NT server disconnected"}
+    response = await DebugClient(manager).request(
+        "inspect",
+        {"target": target, "members": members},
+        timeout=timeout_seconds,
+    )
+    return _trim_debug_response(response)
+
+
+@mcp.tool(
+    annotations={
+        "title": "Read Robot Debug Logs",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+)
+async def nt_debug_logs(
+    limit: Annotated[
+        int,
+        Field(
+            ge=1,
+            le=200,
+            description=(
+                "Newest records to return, from 1 to 200 (the ring's size); "
+                "older matching records are dropped, not summarized."
+            ),
+        ),
+    ] = 50,
+    since: Annotated[
+        int | None,
+        Field(
+            ge=0,
+            description=(
+                "Exclusive sequence cursor: only records with a newer seq are "
+                "returned. Omit to read the newest records regardless of seq."
+            ),
+        ),
+    ] = None,
+    clear: Annotated[
+        bool,
+        Field(
+            description=(
+                "True empties the whole ring after the snapshot, including "
+                "records that limit did not return; False keeps them for a "
+                "later read."
+            )
+        ),
+    ] = False,
+    timeout_seconds: DebugTimeout = 2.0,
+) -> dict:
+    """Read the robot's recent runtime log ring.
+
+    Two producers write here: output captured by ``nt_debug_run`` (``stdout``
+    and ``stderr`` records) and exceptions the runtime guard swallowed in
+    guarded robot callbacks. This is where a crash that did
+    not kill the robot surfaces, so check it after guarded code misbehaves. Each
+    record carries ``seq``, ``kind``, ``text`` and ``count``; repeated
+    identical tracebacks coalesce into one record with an incrementing
+    ``count`` rather than flooding the ring.
+
+    ``next_seq`` is the cursor of the newest record; pass it back as ``since``
+    to receive only newer records. ``clear=True`` empties the whole ring after
+    the snapshot, discarding records that ``limit`` did not return, but the
+    cursor keeps increasing, so sequence numbers are never reused. The ring
+    holds at most 200 records of 2 KB each; ``limit`` selects the newest
+    matching ones, and the whole response is held under 60,000 serialized
+    characters. Records that do not fit are dropped from the oldest end and
+    ``truncated`` becomes true, so the newest records always survive a clip.
+
+    An empty ``records`` list means the agent has nothing new, not that the
+    tool failed; transport failures carry ``error`` (``agent_not_installed``,
+    ``loop_stalled``, ``still_running``, ``unauthorized``, and
+    ``invalid_response`` — a retained ``/Debug/Resp`` value was not a JSON
+    object, a protocol fault whose failure carries no ``hint`` or ``beat_*``
+    fields).
+    """
+    if not manager.is_connected():
+        return {"connected": False, "error": "NT server disconnected"}
+    response = await DebugClient(manager).request(
+        "logs",
+        {"limit": limit, "since": since, "clear": clear},
+        timeout=timeout_seconds,
+    )
+    response, _ = _bounded_log_records(response, "records")
+    return _trim_debug_response(response)
 
 
 def main() -> None:

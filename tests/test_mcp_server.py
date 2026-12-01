@@ -52,7 +52,7 @@ async def test_all_tools_publish_safety_annotations() -> None:
     """Every registered tool exposes complete MCP safety annotations."""
     tools = await nt_mcp_server.mcp.list_tools()
 
-    assert len(tools) == 16
+    assert len(tools) == 20
     by_name = {tool.name: tool for tool in tools}
     assert set(by_name) == {
         "nt_connect",
@@ -71,6 +71,10 @@ async def test_all_tools_publish_safety_annotations() -> None:
         "nt_list_recordings",
         "nt_get_recording_info",
         "nt_query_recording",
+        "nt_debug_status",
+        "nt_debug_run",
+        "nt_debug_inspect",
+        "nt_debug_logs",
     }
 
     annotation_fields = {
@@ -91,6 +95,10 @@ async def test_all_tools_publish_safety_annotations() -> None:
     assert by_name["nt_write_topics"].annotations.destructiveHint is True
     assert by_name["nt_query_recording"].annotations.readOnlyHint is True
     assert by_name["nt_query_recording"].annotations.openWorldHint is False
+    assert by_name["nt_debug_status"].annotations.readOnlyHint is True
+    assert by_name["nt_debug_run"].annotations.destructiveHint is True
+    assert by_name["nt_debug_logs"].annotations.readOnlyHint is False
+    assert by_name["nt_debug_logs"].annotations.destructiveHint is True
 
 
 @pytest.mark.anyio

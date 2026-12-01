@@ -612,6 +612,94 @@ async def test_package_version_falls_back_when_metadata_absent(
     json.dumps(info)
 
 
+# --- changed-value wait primitive (plan Task 1) ---
+
+
+@pytest.mark.anyio
+async def test_wait_for_value_detects_a_new_value(nt_server) -> None:
+    """wait_for_value returns once the value changes, not merely when it is valid."""
+    manager = NTManager()
+    manager.connect(server_ip="127.0.0.1", server_port=PORT, identity="wait-test")
+    try:
+        entry = nt_server.getEntry("/Debug/Probe")
+        entry.setString("first")
+        assert (await manager.get_value_with_time("/Debug/Probe"))[0] == "first"
+
+        async def write_second() -> None:
+            await asyncio.sleep(0.15)
+            entry.setString("second")
+
+        task = asyncio.create_task(write_second())
+        result = await manager.wait_for_value(
+            "/Debug/Probe", timeout=3.0, until=lambda value: value == "second"
+        )
+        await task
+        assert result["found"] is True
+        assert result["value"] == "second"
+        assert result["time_us"] > 0
+    finally:
+        manager.disconnect()
+
+
+@pytest.mark.anyio
+async def test_wait_for_value_times_out_with_the_last_value(nt_server) -> None:
+    manager = NTManager()
+    manager.connect(server_ip="127.0.0.1", server_port=PORT, identity="wait-test")
+    try:
+        nt_server.getEntry("/Debug/Stale").setString("only")
+        result = await manager.wait_for_value(
+            "/Debug/Stale", timeout=0.3, until=lambda value: value == "never"
+        )
+        assert result["found"] is False
+        assert result["value"] == "only"
+    finally:
+        manager.disconnect()
+
+
+@pytest.mark.anyio
+async def test_wait_for_value_after_time_rejects_a_retained_value(
+    nt_server,
+) -> None:
+    """after_time_us requires a *newer* snapshot, not merely a valid one."""
+    manager = NTManager()
+    manager.connect(server_ip="127.0.0.1", server_port=PORT, identity="wait-test")
+    try:
+        entry = nt_server.getEntry("/Debug/AfterTime")
+        entry.setDouble(1.0)
+        retained, retained_time = await manager.get_value_with_time(
+            "/Debug/AfterTime"
+        )
+        assert retained == 1.0
+        assert retained_time > 0
+
+        stale = await manager.wait_for_value(
+            "/Debug/AfterTime",
+            timeout=0.3,
+            until=lambda value: value == 1.0,
+            after_time_us=retained_time,
+        )
+        assert stale["found"] is False
+        assert stale["value"] == 1.0
+
+        async def write_newer() -> None:
+            await asyncio.sleep(0.15)
+            entry.setDouble(2.0)
+
+        task = asyncio.create_task(write_newer())
+        fresh = await manager.wait_for_value(
+            "/Debug/AfterTime",
+            timeout=3.0,
+            until=lambda value: value == 2.0,
+            after_time_us=retained_time,
+        )
+        await task
+        assert fresh["found"] is True
+        assert fresh["value"] == 2.0
+        assert fresh["time_us"] > retained_time
+    finally:
+        manager.disconnect()
+
+
 # NOTE: this test must run LAST in this module. ``setServerTeam`` replaces
 # the whole server list on the shared default NetworkTableInstance, which
 # would break the module-scoped ``manager`` fixture's loopback connection

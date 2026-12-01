@@ -11,7 +11,7 @@ import asyncio
 import fnmatch
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
@@ -250,6 +250,17 @@ class NTManager:
             self._topics_subscription = (subscriber, poller)
         return self._topics_subscription
 
+    def ensure_topic_store(self) -> None:
+        """Start the topics-only subscription that feeds ``get_info``.
+
+        Server announcements are asynchronous, so a caller that will ask
+        about a topic later (the debug client's retained ``ActiveRequest``)
+        should create the subscription early. This never waits for a value and
+        is a no-op while the client is not running.
+        """
+        if self._client_running:
+            self._ensure_topics_subscription()
+
     def connection_info(self) -> dict[str, Any]:
         """Return JSON-serializable connection state.
 
@@ -392,6 +403,72 @@ class NTManager:
                 "server_time_us": server_time if server_time > 1 else None,
             }
         return {"values": values, "metadata": metadata}
+
+    async def get_value_with_time(self, topic: str) -> tuple[Any, int]:
+        """Return ``(value, local_time_us)`` from one NT value snapshot.
+
+        ``value`` is JSON-normalized, or ``None`` when the snapshot is
+        invalid (unpublished topic). ``local_time_us`` is the snapshot's
+        local NT clock timestamp in microseconds, or ``0`` when invalid.
+        See ``_get_value`` for subscription and polling behavior.
+        """
+        snapshot = await self._get_value(topic)
+        if not snapshot.isValid():
+            return None, 0
+        return to_jsonable(snapshot.value()), snapshot.time()
+
+    async def wait_for_value(
+        self,
+        topic: str,
+        *,
+        timeout: float,
+        until: Callable[[Any], bool] | None = None,
+        after_time_us: int | None = None,
+        poll_interval: float = 0.01,
+    ) -> dict[str, Any]:
+        """Poll ``topic`` until ``until(value)`` holds or ``timeout`` elapses.
+
+        Returns ``{"found": bool, "value": Any, "time_us": int,
+        "elapsed_seconds": float}``. The first read subscribes to the topic
+        via ``_get_value``; later iterations re-read the local snapshot,
+        yielding via ``await asyncio.sleep(poll_interval)``, so a *new*
+        value is observed rather than merely a valid one. With ``until``
+        set to ``None`` the wait ends as soon as a valid value is seen.
+
+        ``after_time_us`` raises the bar from "a valid value" to "a value
+        newer than this local timestamp": a snapshot whose ``time()`` is not
+        greater is ignored. Pass the value returned by an earlier
+        ``get_value_with_time`` to refuse a retained reply and require a
+        fresh one. The last observed value is always returned, including on
+        timeout.
+        """
+        start = time.monotonic()
+        deadline = start + timeout
+        entry = self._instance().getEntry(topic)
+        snapshot = await self._get_value(topic)
+        while True:
+            valid = snapshot.isValid()
+            value = to_jsonable(snapshot.value()) if valid else None
+            is_newer = after_time_us is None or (
+                valid and snapshot.time() > after_time_us
+            )
+            if valid and is_newer and (until is None or until(value)):
+                return {
+                    "found": True,
+                    "value": value,
+                    "time_us": snapshot.time(),
+                    "elapsed_seconds": time.monotonic() - start,
+                }
+            now = time.monotonic()
+            if now >= deadline:
+                return {
+                    "found": False,
+                    "value": value,
+                    "time_us": snapshot.time() if valid else 0,
+                    "elapsed_seconds": now - start,
+                }
+            await asyncio.sleep(poll_interval)
+            snapshot = entry.getValue()
 
     async def get_info(self, topic: str) -> dict | None:
         """Return JSON-serializable metadata for ``topic`` or ``None``.

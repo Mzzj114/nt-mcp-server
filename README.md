@@ -61,7 +61,7 @@ Verify the connection with `opencode mcp list`.
 
 ## Tools
 
-The server exposes 16 tools (13 live + 3 offline). Every live response includes a `connected` flag. Reads and writes have separate tools.
+The server exposes 20 tools (17 live + 3 offline). Every live response includes a `connected` flag. Reads and writes have separate tools; four `nt_debug_*` tools talk to a robot-side agent instead of to topics (see [Live debug channel](#live-debug-channel)).
 
 ### Live tools
 
@@ -78,12 +78,52 @@ The server exposes 16 tools (13 live + 3 offline). Every live response includes 
 | `nt_start_subscription` | Start a persistent in-memory subscription and return its `subscription_id`. `buffer_size` bounds retained events; oldest events are discarded when full.                                                                                                                  |
 | `nt_poll_subscription`  | Read buffered events; `clear=True` clears them after polling.                                                                                                                                                                                                             |
 | `nt_stop_subscription`  | Stop the subscription and free its resources.                                                                                                                                                                                                                             |
-| `nt_start_recording`    | Start an NDJSON recording and immediately return its `recording_id` and path for a human-controlled test window. With no selectors it records every topic. Optional `label` is echoed by receipts and listings; `idle_stop_seconds` ends capture after a quiet period.                                                                        |
-| `nt_stop_recording`     | Close a recording and return a compact receipt with timing, row count, topic names, label, idle-stop state and truncation flags, without sample values.                                                                                                                                                                                    |
+| `nt_start_recording`    | Start an NDJSON recording and immediately return its `recording_id` and path for a human-controlled test window.                                                                                                                                                          |
+| `nt_stop_recording`     | Close a recording and return a compact receipt with timing, row count, topic names and truncation flags, without sample values.                                                                                                                                           |
+| `nt_debug_status`       | Probe the robot-side debug agent: version, robot class/module, driver-station mode, loop count, last loop time, token requirement. Token-exempt; call it first.                                                                                      |
+| `nt_debug_run`          | Execute Python in the agent's persistent namespace. Returns `result_repr`, captured `stdout`/`stderr`, `exception` and optionally drained `logs`. Replaces hand-written command topics.                                                                                   |
+| `nt_debug_inspect`      | Describe a live object in that namespace: `repr`, qualified type, and for callables signature and doc; `members=True` also lists public attribute names.                                                                                                                 |
+| `nt_debug_logs`         | Read the agent's ring of captured output and swallowed exceptions. `since` is a sequence cursor; `clear=True` empties the whole ring, including records that `limit` did not return.                                                                                     |
 
 Live sampling, subscriptions, recordings and recording queries share `prefixes`, exact `topics`, `regex` and `wildcard` selectors. Entries within a list are ORed; different selector kinds are ANDed. At least one selector is required for inline sampling, subscriptions and queries; `nt_start_recording` with no selectors captures every topic. A bare `prefixes=["/"]` is allowed for recordings, but refused for inline sampling and recording queries unless another selector narrows it.
 
 `nt_sample` blocks for its fixed window and returns inline results. For an interactive test, call `nt_start_recording`, perform the test, then call `nt_stop_recording`. Use the returned ID for offline analysis after the file closes.
+
+### Live debug channel
+
+Four tools drive a small agent on the robot. The agent is one file, `debug_agent.py`, vendored into the robot project root and deployed like any other source file:
+
+```powershell
+uv run nt-debug-install --project <robot project>
+```
+
+Commit the generated file and wire it in `robot.py`. `periodic()` is what services requests — without it the agent never answers, `nt_debug_status` reports `agent_not_installed` and every tool times out. The installer prints these lines and where they go:
+
+```python
+from debug_agent import DebugAgent
+
+# last line of robotInit():
+self.debug = DebugAgent(self)
+
+# last line of robotPeriodic():
+self.debug.periodic()
+```
+
+**Test-only, off by default in competition builds.** This channel executes arbitrary Python on the robot. Do not enable it on a competition robot: construct `DebugAgent(self, enabled=False)` there, which installs no guards, publishes no `/Debug/*` topics and makes `periodic()` return immediately. `swallow=False` makes the runtime guard record and re-raise an exception instead of swallowing it. Configure a token for any non-competition use: pass it to `DebugAgent(self, token=...)` and set the same `NT_DEBUG_TOKEN` in the MCP server's environment before it starts. The token is the only access control, and only `nt_debug_status` is exempt.
+
+Deploy normally (`python -m robotpy deploy`). `nt-debug-install --check` exits non-zero when the project copy drifts from the shipped agent.
+
+The debug loop is four steps:
+
+1. **Deploy.** Vendor the agent, wire it into `robot.py`, and deploy. The agent answers on `/Debug/*`, reports the request it is handling on `/Debug/ActiveRequest`, and advances `/Debug/Beat` every loop.
+2. **Observe.** `nt_debug_status` confirms the agent is present, reports the robot class/module and loop count, and says whether the other debug tools need a token.
+3. **Verify.** `nt_debug_run(code="robot.driver.value")` executes code and returns a structured result; `nt_debug_logs` shows exceptions the runtime guard swallowed in robot code. `nt_debug_inspect` confirms an object or method before you call it. `nt_debug_run` replaces writing a command to `/Debug/Cmd` by hand: you get the result, output and exception in one response instead of adding a one-shot command topic to the robot.
+4. **Edit, redeploy.** The channel changes nothing on disk, so make the permanent edit on the laptop and deploy normally. Restarting the process resets every in-memory effect.
+
+Limits to keep in mind:
+
+- **`nt_debug_inspect` has no timeout.** It resolves and `repr`s live objects on the robot loop thread, so a blocking `__repr__` or `__getattr__` stalls the loop. Inspect plain data first.
+- **A frozen `Beat` is inconclusive.** Executing a request blocks the same thread that advances `/Debug/Beat`, so `loop_stalled` (the historical code name) can also mean a long op. A retained `/Debug/ActiveRequest` that names your request proves handling began — not that it will finish or that it is still executing; the failure reports the boolean `request_started` and never echoes the marker's raw value. A different or absent marker (older agents) is only an observation. A retained `/Debug/Resp` matching the id is completion; `request_started` only proves entry, `nt_debug_status` measures loop liveness (not a specific request) and logs are only clues. Do not resend a `run` merely because a wait expired, and restart only after confirming the loop is stuck.
 
 ### Read value metadata
 
@@ -171,7 +211,7 @@ The `nt-recorder` CLI remains available independently of MCP, including `--team 
 ## Development
 
 - Python 3.14.0 venv in `.venv`; deps installed from `requirements.txt` (`fastmcp==3.4.7`, `pyntcore==2026.2.2`).
-- Tests: `uv run pytest tests/ -v`
+- Tests: `uv run --with pytest pytest tests/ -v` (`pytest` is not a project dependency)
 
 To run the mcp server by yourself from a local checkout, start the stdio MCP server with:
 
