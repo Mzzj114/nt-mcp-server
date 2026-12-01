@@ -15,15 +15,15 @@ Server runs on **stdio** — MCP clients (opencode) launch it via `opencode.json
 
 Package `nt_mcp_server/` (7 modules; the NT and recording layers stay strictly layered — each lower layer knows nothing about the one above):
 
-- `__init__.py` — FastMCP `mcp` instance + all 20 tool definitions. **Imports no ntcore.** Tools delegate to the module-level `manager = NTManager()`; the debug tools also construct `DebugClient(manager)`. Sync tools (`nt_write_topics`, `nt_disconnect`, etc.) are plain functions; read tools are `async`.
+- `__init__.py` — FastMCP `mcp` instance + all 22 tool definitions. **Imports no ntcore.** Tools delegate to the module-level `manager = NTManager()`; the debug tools also construct `DebugClient(manager)`. Sync tools (`nt_write_topics`, `nt_disconnect`, etc.) are plain functions; read tools are `async`.
 - `nt_manager.py` — `NTManager`: pure NT4 client lifecycle + reads/writes/subscribe streams. No MCP/FastMCP imports. Lazy default instance via `ntcore.NetworkTableInstance.getDefault()`.
 - `nt_recorder.py` — two unrelated pieces: the `nt-recorder` CLI (argparse `main`), and the **synchronous offline NDJSON reader API** (`list_recordings`, `get_history`, `subscribe_offline`, `get_windows`, `build_table`, `describe_window`, …; readers take `return_meta=True` to add `rows`/`total_rows`/`truncated`/`window`; `get_recording_info(include_activity=True)` adds per-topic timing) used by the offline MCP tools.
 - `nt_types.py` — value normalization (`to_jsonable`), homogeneous-list classification, summaries. Pure, no connection state.
 - `nt_debug.py` — `DebugClient`: the client half of the robot debug protocol — process-unique request ids, request/response correlation over `/Debug/Req`/`/Debug/Resp`, and the `Beat`/`ActiveRequest` timeout diagnosis. Imports `NTManager`; no FastMCP.
-- `debug_agent.py` — the robot-side `DebugAgent`, vendored into a robot project by `nt-debug-install`. Services one request per `periodic()`, runs code, and keeps the runtime log ring. Imports only the standard library + `ntcore`; **never imports `nt_mcp_server`**.
+- `debug_agent.py` — the robot-side `DebugAgent`, vendored into a robot project by `nt-debug-install`. Services one request per `periodic()`, runs code, patches modules in memory, and keeps the runtime log ring. Imports only the standard library + `ntcore`; **never imports `nt_mcp_server`**.
 - `debug_install.py` — the `nt-debug-install` CLI: copies `debug_agent.py` into a project root and reports drift with `--check`.
 
-20 tools = 17 live + 3 offline (`nt_list_recordings`, `nt_get_recording_info`, `nt_query_recording`). The live tools include the four `nt_debug_*` tools (see Debug channel below) and a nonblocking `nt_start_recording` / `nt_stop_recording` pair for human-controlled test windows. **Every live tool response carries a top-level `connected` flag; disconnected reads return `{"connected": false, "error": ...}` instead.**
+22 tools = 19 live + 3 offline (`nt_list_recordings`, `nt_get_recording_info`, `nt_query_recording`). The live tools include the six `nt_debug_*` tools (see Debug channel below) and a nonblocking `nt_start_recording` / `nt_stop_recording` pair for human-controlled test windows. **Every live tool response carries a top-level `connected` flag; disconnected reads return `{"connected": false, "error": ...}` instead.**
 
 Bounded-output contract: `nt_sample` observes a fixed window (up to 60 seconds) and defaults to `output="summary"`; `output="samples"` returns per-topic rows. Both modes and `nt_query_recording` are bounded by per-topic `limit`, total `max_rows` (default/maximum 5000), and a 60,000-character ceiling. Their responses state `rows`/`total_rows`/`truncated`, including summary mode. Per-topic `limit` clipping is visible in `output="windows"` too (`total_rows` counts windows before the clip). Summary statistics describe retained rows and add `std`, `span_seconds`, `effective_hz`, `max_gap_seconds` and `first_time`/`max_time`. `nt_query_recording` also accepts `output="windows"` (contiguous activity intervals split by `window_gap_seconds`) and `output="table"` (one common grid via `table_interval_seconds`, reusing values only within `table_max_gap_seconds`); those modes use `rows`/`total_rows` for windows or grid rows. Table mode reads every source sample in the window (per-topic `limit` is not a source cap) and trims `columns` with `columns_truncated` when long names would breach the character ceiling. File capture uses `nt_start_recording`/`nt_stop_recording`; stop returns a compact value-free receipt. Finished/auto-stopped recorders are reaped by a task done-callback and their receipts (or capture error) kept in a small bounded cache so a late stop still reports the outcome. Offline queries resolve and return the actual recording id and refuse active files managed by this server.
 
@@ -50,15 +50,17 @@ The debug tools share the server's response ceiling: every `nt_debug_*` reply
 is held under 60,000 serialized characters, with `truncated` (and per-field
 flags such as `logs_truncated`) reporting any reduction. `nt_debug_run` clips
 each of `result_repr`/`stdout`/`stderr` to 8 KB, the log ring holds 200
-records of 2 KB each. The JSON-encoded request must stay under 640 KB;
-escape-heavy payloads are reported as `request_too_large`, not silently
-rejected.
+records of 2 KB each, and `nt_debug_patch` accepts source up to 512 KB. The
+JSON-encoded request must stay under 640 KB, and escape-heavy source (quotes,
+backslashes, control characters, non-ASCII) can hit that transport ceiling
+first: it is reported as `request_too_large`, not silently re-refused.
 
 ### Debug channel
 
-Four tools drive a robot-side agent: `nt_debug_status` (token-exempt liveness
+Six tools drive a robot-side agent: `nt_debug_status` (token-exempt liveness
 and config), `nt_debug_run` (execute Python in a persistent namespace),
-`nt_debug_inspect`, and `nt_debug_logs`. The
+`nt_debug_inspect`, `nt_debug_logs`, `nt_debug_patch` (load edited module
+source into the live classes), and `nt_debug_revert` (undo one patch). The
 agent is `debug_agent.py`, vendored into the robot project with
 `uv run nt-debug-install --project <robot project>`, then constructed once in
 `robot.py` (`DebugAgent(self)` as the last line of `robotInit()`) and serviced
@@ -82,23 +84,47 @@ Call `nt_debug_status` first: it separates an absent agent
 (`agent_not_installed`) from a live agent that did not answer (`timeout` with
 `Beat` present) and reports whether the other ops need a token.
 
-The channel is **in-memory only**: it executes code in the running process and
-never writes to the roboRIO's filesystem. Restarting or redeploying resets the
-process.
+The channel is **in-memory only**. No patch is written to the roboRIO and no
+file on disk is changed; every patch dies with the robot process, and a
+restart or redeploy returns to the deployed code. A patch rebinds attributes
+on the live class objects, so existing instances change on their next call,
+but:
 
+- `__init__` changes are not retroactive; existing instances are not
+  re-initialised.
+- Module-level side effects re-run while the patched source loads. A side
+  effect that cannot run twice (a second `rev.SparkMax(...)`) fails the
+  patch and nothing is applied.
+- Removed methods stay on the live class (deleting could break running code)
+  and are only reported as `removed`.
+- Bound callbacks captured before the patch (for example `addPeriodic(...)`
+  or `Trigger(...)` registrations made in `robotInit`) keep the old function.
+  The patch response warns, best-effort, when it finds such references.
 - A frozen `Beat` is not by itself a diagnosis: the same thread advances it, so
   a long op freezes it too. A retained `/Debug/ActiveRequest` naming the
   request proves handling began, not that it will finish or that it is still
   executing; the failure reports this as the boolean `request_started` rather
   than echoing the marker. A different value or an absent topic (older agent)
   is only an observation. `loop_stalled` keeps its historical code name but is
-  inconclusive. Before repeating a `run`, a retained
+  inconclusive. Before repeating a `run`, `patch` or `revert`, a retained
   `Resp` matching the id is completion; `request_started` only proves entry,
   `nt_debug_status` measures loop liveness (not a specific request) and logs
   are only supporting clues. Restart only after confirming the loop is stuck.
 
 Documented limits:
 
+- A patched method that uses zero-argument `super()` keeps the discarded
+  class in its `__class__` cell, so `super()` resolves against a foreign
+  class. Write `super(CurrentClass, self)` in patched code.
+- The runtime guard is call-time only. An `async def` or generator patched at
+  module level or as a class method raises on await/iteration, outside the
+  swallow contract; that exception reaches the robot loop.
+- `__slots__` layout is fixed at class creation; a patch can rebind methods but
+  cannot add, remove or replace slots. The live slot descriptors are left
+  untouched and a source whose `__slots__` differs is applied with a warning.
+- A class the patch adds inherits the *live* classes its source redeclares
+  (bases are re-based in place). If re-basing hits a layout conflict the whole
+  patch is refused with `class_rebase_failed` and nothing is applied.
 - `nt_debug_inspect` resolves and `repr`s live objects with no timeout, so a
   blocking `__repr__` or `__getattr__` stalls the robot loop thread. Inspect
   plain data first.

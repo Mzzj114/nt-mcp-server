@@ -59,14 +59,15 @@ Wait a few seconds for the robot/sim to boot, then proceed with the chosen workf
 
 - the behavior you need to test is behind a method call, not a topic;
 - you need live object state that no topic exposes;
-- the change is experimental, and a redeploy/restart would lose the state you are debugging.
+- the fix is a few lines, and a redeploy/restart would lose the state you are debugging.
 
 Stay with topic tools for setting an existing `/SmartDashboard/MCP/*` input or watching published telemetry. The debug channel needs `debug_agent.py` deployed and enabled on the robot; when it is missing, `nt_debug_status` reports `agent_not_installed`.
 
 1. `nt_debug_status` — is the agent present, is `/Debug/Beat` advancing, is a token required? This op is token-exempt, so it answers even when the others cannot.
-2. `nt_debug_inspect(target="robot.driver", members=True)` - confirm the API and signature before calling it.
-3. `nt_debug_run(code="...")` - execute in the agent's persistent namespace and read `result_repr`, `stdout`, `stderr`, `exception` and drained `logs`. This replaces writing a command to `/Debug/Cmd` by hand. Follow with `nt_debug_logs` to see exceptions the runtime guard swallowed in robot code.
-4. Make the permanent edit on the laptop and redeploy. The channel changes nothing on disk, so restarting the process resets every in-memory effect.
+2. `nt_debug_inspect(target="robot.driver", members=True)` — confirm the API and signature before calling or patching it.
+3. `nt_debug_patch(path="subsystems/swerve_drive.py", dry_run=True)` — review the added/changed/removed report; repeat without `dry_run` to apply. The source is read from the laptop project, compiled, and rebound onto the live classes in memory. Nothing is written to disk or deployed.
+4. `nt_debug_run(code="...")` — execute in the agent's persistent namespace and read `result_repr`, `stdout`, `stderr`, `exception` and drained `logs`. This replaces writing a command to `/Debug/Cmd` by hand. Follow with `nt_debug_logs` to see exceptions the runtime guard swallowed in patched code.
+5. `nt_debug_revert` — undo the last patch, then edit the real file and redeploy. Patches die with the robot process.
 
 ### Failure vocabulary
 
@@ -75,15 +76,18 @@ Stay with topic tools for setting an existing `/SmartDashboard/MCP/*` input or w
 | `agent_not_installed` | No `/Debug/Beat`; the agent is absent or disabled.          | Vendor `debug_agent.py`, wire it into `robot.py`, redeploy.                      |
 | `unauthorized`        | Token missing or different.                                 | Make the robot token and the MCP server's `NT_DEBUG_TOKEN` match.                |
 | `loop_stalled`        | `Beat` snapshots equal and no `ActiveRequest` named the request; inconclusive. | A retained `/Debug/Resp` matching the id is completion; `request_started` only proves entry; status/logs are clues. Restart only after confirming the loop is stuck. |
-| `still_running`       | A matching `ActiveRequest` (entry) or changed `Beat`; completion unknown. | Do not resend a `run`; a retained `/Debug/Resp` matching the id is completion. |
-| `request_too_large`   | The JSON request exceeded the 640 KB transport ceiling.     | Shorten the code: escaping quotes, backslashes, control chars or non-ASCII inflates the payload. |
+| `still_running`       | A matching `ActiveRequest` (entry) or changed `Beat`; completion unknown. | Do not resend a `run`/`patch`/`revert`; a retained `/Debug/Resp` matching the id is completion. |
+| `request_too_large`   | The JSON request exceeded the 640 KB transport ceiling.     | Shorten the source: escaping quotes, backslashes, control chars or non-ASCII inflates it past the 512 KB source cap. |
 | `invalid_response`    | A retained `/Debug/Resp` value was not a JSON object.       | Treat it as a protocol fault, not an absent agent; it carries no `hint`/`beat_*`. |
 
 `busy` means another request is still executing. Every debug tool checks the connection first: when the NT client is not connected they return `{"connected": false, "error": "NT server disconnected"}`, so call `nt_connect` in that case. `not_connected` itself appears only in a connect/disconnect race.
 
-### Limits that change how you run code
+### Limits that change how you patch
 
+- A patched method that uses zero-argument `super()` keeps the discarded class in its `__class__` cell, so `super()` resolves against a foreign class. Write `super(CurrentClass, self)` in patched code.
+- The runtime guard is call-time only: an `async def` or generator patched at module level or as a class method raises on await/iteration, outside the swallow contract.
 - `nt_debug_inspect` resolves and `repr`s live objects with no timeout; a blocking `__repr__` or `__getattr__` stalls the robot loop.
+- In-memory only: `__init__` changes do not apply to existing instances, module-level side effects re-run when a patch loads, removed methods stay on the class, and bound callbacks captured before the patch keep the old code.
 
 ## 6. Wrap up
 

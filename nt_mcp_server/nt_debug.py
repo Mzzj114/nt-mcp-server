@@ -94,10 +94,12 @@ ERROR_NOT_CONNECTED = "not_connected"
 
 MAX_REQUEST_BYTES = 640 * 1024
 
-# The ceiling covers the whole JSON payload, including the code string: JSON
-# escaping can inflate quotes, backslashes, control characters and non-ASCII
-# text by up to ~6x, so an escape-heavy payload hits this limit first and is
-# reported as ``request_too_large``.
+# ``nt_debug_patch`` accepts source up to 512 KiB (512 * 1024 source bytes).
+# That is not the same as 512 KiB on the wire: JSON escaping can inflate
+# quotes, backslashes, control characters and non-ASCII text by up to ~6x, so
+# an escape-heavy maximum-size source hits this request ceiling first and is
+# reported as ``request_too_large``. The tool says so instead of promising
+# that anything it accepts reaches the agent.
 
 # A random per-process session prefix plus a counter. The prefix is random
 # rather than clock-derived because two servers starting in the same
@@ -270,7 +272,7 @@ class DebugClient:
         # measures the loop over its own wait rather than a stale window.
         #
         # Waiting for the channel counts against this request's own timeout: a
-        # 2 s status probe must not spend 10 s queueing behind a long run and then
+        # 2 s status probe must not spend 10 s queueing behind a patch and then
         # another 2 s waiting, which would contradict the tool's timeout. A
         # request that cannot get the channel in time reports ``busy``.
         lock = _request_lock()
@@ -525,7 +527,7 @@ class DebugClient:
                 f"{beat} changed from {beat_before!r} to {beat_after!r} "
                 "between the snapshots around the wait, so the op is probably "
                 "still running",
-                f"{check_first}. Do not resend a run merely "
+                f"{check_first}. Do not resend a run, patch or revert merely "
                 "because this wait expired",
             )
 

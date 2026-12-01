@@ -29,19 +29,23 @@ Ops implemented here
             stdout/stderr and clipping each of result/stdout/stderr to 8 KB.
             ``clear_logs`` drains the log ring into ``logs`` before executing,
             so the previous output is returned without hiding this run's own.
+``patch``   compile new source for an already-imported module and ``setattr``
+            the new attributes onto the live classes, in memory only.
+``revert``  restore the bindings captured by the previous ``patch``.
 ``logs``    recent runtime log records (guarded exceptions, captured output).
 ``inspect`` repr/signature/doc/members of a live object in the namespace.
 
-``run`` can take the robot down: it executes arbitrary Python on the robot.
+``run`` and ``patch`` can take the robot down: they execute arbitrary Python on
+the robot.
 It is a test/debug feature. See the design doc.
 
 Runtime guard
 -------------
 ``__init__`` wraps the robot class's ``robotPeriodic`` and each mode's
 ``*Init``/``*Periodic`` so an exception is recorded in the log ring and
-swallowed instead of killing the loop. ``robotPeriodic`` also services a
-pending request when it raises before its usual ``periodic()`` call, so the
-channel keeps answering.
+swallowed instead of killing the loop; functions rebound by ``patch`` get the
+same guard. ``robotPeriodic`` also services a pending request when it raises
+before its usual ``periodic()`` call, so the channel keeps answering.
 ``DebugAgent(..., swallow=False)`` records and re-raises instead.
 
 Installer note
@@ -57,7 +61,9 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import enum
 import functools
+import gc
 import hashlib
 import hmac
 import importlib
@@ -90,6 +96,13 @@ RECENT_ID_LIMIT = 32
 # Runtime log ring: 200 records, each clipped to this many characters.
 LOG_LIMIT = 200
 LOG_TEXT_LIMIT = 2 * 1024
+
+# Undo history per patched module; oldest entries are dropped.
+UNDO_LIMIT = 10
+
+# How far ``_remap_enum_values`` descends into nested containers before it
+# leaves a value alone; enum members in a module constant are shallow.
+ENUM_REMAP_DEPTH = 8
 
 # Robot-callbacks wrapped by ``__init__`` so an exception is recorded, not
 # propagated. Only the ones the robot class actually defines are touched.
@@ -151,6 +164,204 @@ def _elapsed_ms(started: float) -> float:
 
 def _format_exception(exc: BaseException) -> str:
     return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+
+
+class _FunctionRebuilder:
+    """Rebuild staged functions together with the closures that captured them.
+
+    The patch body is exec'd into a copy of the live module dict, so every
+    function it creates reads the staged globals. A decorator returns a wrapper
+    that closes over the function it decorated (and may itself come from
+    another module), so rebuilding only the wrapper's ``__globals__`` leaves
+    the captured cell pointing at the staged original -- whose own globals are
+    still the staged copy. Discovery follows closure cells and ``__wrapped__``
+    links transitively and is cycle-safe; replacement cells are allocated once
+    per original cell and backfilled after every rebuilt function exists, so a
+    cell shared by two functions stays shared and nonlocal decorator state
+    survives. A function owned by another module keeps its own globals.
+
+    Discovery is incremental per ``retarget`` call. A previously visited node
+    already had all of its outgoing references visited, so a new root can reach
+    a function rebuilt by an earlier call, but no earlier closure can depend on
+    a newly discovered node. Each call therefore keeps its own reverse
+    dependency edges and affected set, reuses the persistent visited/rebuilt
+    maps and replacement cells, and backfills only the cells created during
+    that build. Re-backfilling an older cell would erase a runtime mutation of
+    a shared ``nonlocal`` cell (a decorator may close over a switch), and
+    rescanning every node / rebuilding every function per root would be
+    quadratic.
+
+    One plan is used for a whole patch, so a function referenced by several
+    members, classes or module bindings is rebuilt once and aliasing holds.
+    """
+
+    def __init__(
+        self,
+        staged_globals: dict[str, Any],
+        live_globals: dict[str, Any],
+        enum_members: dict[int, Any] | None = None,
+    ) -> None:
+        self._staged = staged_globals
+        self._live = live_globals
+        self._enum_members = enum_members or {}
+        self._visited: dict[int, types.FunctionType] = {}
+        self._changed: set[int] = set()
+        self._rebuilt: dict[int, types.FunctionType] = {}
+        self._new_cells: dict[int, types.CellType] = {}
+        self._cell_targets: dict[int, types.FunctionType] = {}
+
+    def retarget(self, value: Any) -> Any:
+        """Return ``value`` with staged functions (and their wrappers) rebuilt."""
+        if isinstance(value, staticmethod):
+            inner = self._function(value.__func__)
+            return value if inner is value.__func__ else staticmethod(inner)
+        if isinstance(value, classmethod):
+            inner = self._function(value.__func__)
+            return value if inner is value.__func__ else classmethod(inner)
+        if isinstance(value, property):
+            fget = self._function(value.fget)
+            fset = self._function(value.fset)
+            fdel = self._function(value.fdel)
+            if fget is value.fget and fset is value.fset and fdel is value.fdel:
+                return value
+            return property(fget, fset, fdel, doc=value.__doc__)
+        return self._function(value)
+
+    def _function(self, fn: Any) -> Any:
+        if not isinstance(fn, types.FunctionType):
+            return fn
+        affected = self._discover(fn)
+        if affected:
+            self._build(affected)
+        return self._rebuilt.get(id(fn), fn)
+
+    def _discover(self, root: types.FunctionType) -> set[int]:
+        """Discover ``root``'s unseen function graph; return the affected ids."""
+        affected: set[int] = set()
+        dependants: dict[int, list[int]] = {}
+        stack = [root]
+        while stack:
+            fn = stack.pop()
+            fn_id = id(fn)
+            if fn_id in self._visited:
+                # Its outgoing references were all visited by an earlier call.
+                continue
+            self._visited[fn_id] = fn
+            if fn.__globals__ is self._staged:
+                affected.add(fn_id)
+            for reference in self._references(fn):
+                ref_id = id(reference)
+                dependants.setdefault(ref_id, []).append(fn_id)
+                if ref_id in self._changed:
+                    # Reaching an already rebuilt function makes this new
+                    # wrapper depend on a changed one.
+                    affected.add(fn_id)
+                stack.append(reference)
+        # Propagate only through this call's new nodes: an old node cannot
+        # reference a node discovered later.
+        worklist = list(affected)
+        while worklist:
+            fn_id = worklist.pop()
+            for dependant in dependants.get(fn_id, ()):
+                if dependant not in affected:
+                    affected.add(dependant)
+                    worklist.append(dependant)
+        self._changed |= affected
+        return affected
+
+    @staticmethod
+    def _references(fn: types.FunctionType) -> list[types.FunctionType]:
+        """Python functions this function captures in cells or wraps."""
+        references = []
+        for cell in fn.__closure__ or ():
+            try:
+                contents = cell.cell_contents
+            except ValueError:  # an empty cell is legal; nothing to follow
+                continue
+            if isinstance(contents, types.FunctionType):
+                references.append(contents)
+        wrapped = fn.__dict__.get("__wrapped__")
+        if isinstance(wrapped, types.FunctionType):
+            references.append(wrapped)
+        return references
+
+    def _build(self, affected: set[int]) -> None:
+        created_cells: dict[int, types.CellType] = {}
+        for fn_id in affected:
+            if fn_id in self._rebuilt:
+                continue
+            self._rebuilt[fn_id] = self._rebuild(
+                self._visited[fn_id], created_cells
+            )
+        # Every function built in this call now exists, so its cells can be
+        # filled in (including cycles). Cells materialised by an earlier build
+        # are deliberately not touched again: they may hold a runtime mutation.
+        for cell_id, cell in created_cells.items():
+            target = self._cell_targets[cell_id]
+            cell.cell_contents = self._rebuilt.get(id(target), target)
+        for fn_id in affected:
+            rebound = self._rebuilt.get(fn_id)
+            if rebound is None:  # pragma: no cover - affected is built above
+                continue
+            wrapped = self._visited[fn_id].__dict__.get("__wrapped__")
+            if isinstance(wrapped, types.FunctionType):
+                rebound.__wrapped__ = self._rebuilt.get(id(wrapped), wrapped)
+
+    def _rebuild(
+        self,
+        fn: types.FunctionType,
+        created_cells: dict[int, types.CellType],
+    ) -> types.FunctionType:
+        closure = []
+        for cell in fn.__closure__ or ():
+            try:
+                contents = cell.cell_contents
+            except ValueError:
+                closure.append(cell)
+                continue
+            if (
+                isinstance(contents, types.FunctionType)
+                and id(contents) in self._changed
+            ):
+                cell_id = id(cell)
+                new_cell = self._new_cells.get(cell_id)
+                if new_cell is None:
+                    # Allocated empty and backfilled by ``_build``: a cycle
+                    # would otherwise need the function before it exists. The
+                    # persistent map keeps this replacement shared when another
+                    # closure uses the same original cell.
+                    new_cell = types.CellType()
+                    self._new_cells[cell_id] = new_cell
+                    self._cell_targets[cell_id] = contents
+                    created_cells[cell_id] = new_cell
+                closure.append(new_cell)
+            else:
+                closure.append(cell)
+        rebound = types.FunctionType(
+            fn.__code__,
+            self._live if fn.__globals__ is self._staged else fn.__globals__,
+            fn.__name__,
+            fn.__defaults__,
+            tuple(closure) or None,
+        )
+        rebound.__kwdefaults__ = fn.__kwdefaults__
+        rebound.__annotations__ = dict(fn.__annotations__)
+        rebound.__dict__.update(fn.__dict__)
+        rebound.__qualname__ = fn.__qualname__
+        rebound.__module__ = fn.__module__
+        rebound.__doc__ = fn.__doc__
+        if self._enum_members:
+            if rebound.__defaults__:
+                rebound.__defaults__ = tuple(
+                    DebugAgent._remap_enum_values(item, self._enum_members)
+                    for item in rebound.__defaults__
+                )
+            if rebound.__kwdefaults__:
+                rebound.__kwdefaults__ = {
+                    name: DebugAgent._remap_enum_values(item, self._enum_members)
+                    for name, item in rebound.__kwdefaults__.items()
+                }
+        return rebound
 
 
 class DebugAgent:
@@ -218,8 +429,11 @@ class DebugAgent:
         # so.
         self._service_count = 0
 
-        # Filled by ``_install_loop_guards`` below.
+        # Task 4 (loop-method guard) populates this; Task 3 (patch) uses _undo.
         self._wrapped_loop_methods: list[str] = []
+        self._undo: dict[str, list[dict[str, Any]]] = {}
+        self._undo_order: list[str] = []
+        self._revisions: dict[str, int] = {}
 
         # Runtime log ring. ``_log_keys`` runs parallel to ``_log_ring`` and
         # holds the coalescing key of error records (None for other kinds).
@@ -234,6 +448,8 @@ class DebugAgent:
         self._ops: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "status": self._op_status,
             "run": self._op_run,
+            "patch": self._op_patch,
+            "revert": self._op_revert,
             "logs": self._op_logs,
             "inspect": self._op_inspect,
         }
@@ -470,7 +686,24 @@ class DebugAgent:
             "ok": True,
         }
         if isinstance(result, dict):
+            # Ops such as ``patch`` and ``revert`` report a refusal with an
+            # ``error`` field instead of raising. A client that trusts the
+            # protocol's success fields must not see ``state="ok"`` for a
+            # request that changed nothing. An op that sets ``state``/``ok``
+            # itself keeps its own envelope, and ``run`` reports a raised
+            # exception as data (``exception``), not as an error.
+            error_code = result.get("error")
+            refused = (
+                isinstance(error_code, str)
+                and bool(error_code)
+                and "state" not in result
+                and "ok" not in result
+            )
             response.update(result)
+            if refused:
+                response["state"] = "error"
+                response["ok"] = False
+                response.setdefault("message", error_code)
         response.setdefault("duration_ms", _elapsed_ms(started))
         return response
 
@@ -525,6 +758,35 @@ class DebugAgent:
         if not isinstance(clear_logs, bool):
             raise _RequestError("invalid_args", "'clear_logs' must be a boolean")
         return self._run(code, mode, clear_logs=clear_logs)
+
+    def _op_patch(self, args: dict[str, Any]) -> dict[str, Any]:
+        module_name = args.get("module")
+        if not isinstance(module_name, str) or not module_name.strip():
+            raise _RequestError("invalid_args", "'module' must be a non-empty string")
+        source = args.get("source")
+        if not isinstance(source, str):
+            raise _RequestError("invalid_args", "'source' must be a string")
+        rebind = args.get("rebind")
+        if rebind is None:
+            rebind = True
+        if not isinstance(rebind, bool):
+            raise _RequestError("invalid_args", "'rebind' must be a boolean")
+        dry_run = args.get("dry_run")
+        if dry_run is None:
+            dry_run = False
+        if not isinstance(dry_run, bool):
+            raise _RequestError("invalid_args", "'dry_run' must be a boolean")
+        return self._apply_patch(module_name, source, rebind=rebind, dry_run=dry_run)
+
+    def _op_revert(self, args: dict[str, Any]) -> dict[str, Any]:
+        module_name = args.get("module")
+        if module_name is not None and (
+            not isinstance(module_name, str) or not module_name.strip()
+        ):
+            raise _RequestError(
+                "invalid_args", "'module' must be a non-empty string when provided"
+            )
+        return self._revert(module_name)
 
     def _op_logs(self, args: dict[str, Any]) -> dict[str, Any]:
         limit = args.get("limit", 50)
@@ -597,6 +859,8 @@ class DebugAgent:
                 "swallow": self._swallow,
                 "prefix": self._prefix,
             },
+            "undo_depth": {name: len(stack) for name, stack in self._undo.items()},
+            "revisions": dict(self._revisions),
             "namespace_keys": sorted(
                 key for key in self._namespace if not key.startswith("__")
             ),
@@ -728,7 +992,7 @@ class DebugAgent:
     # -- runtime guard and log ring ---------------------------------------
 
     def _guard(self, fn: Callable[..., Any]) -> Callable[..., Any]:
-        """Wrap ``fn`` so an exception from guarded robot code is recorded."""
+        """Wrap ``fn`` so a patched-code exception is recorded, not propagated."""
 
         @functools.wraps(fn)
         def guarded(*args: Any, **kwargs: Any) -> Any:
@@ -756,7 +1020,7 @@ class DebugAgent:
         The documented wiring calls ``periodic()`` as the last line of
         ``robotPeriodic()``. If robot code raises before that line the request
         is never consumed and ``Beat`` freezes, so the channel dies exactly
-        when its logs are most needed. Servicing from
+        when its logs or a corrective patch are most needed. Servicing from
         the exception path keeps it alive. ``_service_count`` (not a flag)
         makes this one-shot per loop call: it survives an explicit
         ``periodic()`` earlier in the body and prevents a second service when
@@ -966,3 +1230,1037 @@ class DebugAgent:
                 name for name in dir(obj) if not name.startswith("__")
             )
         return response
+
+    # -- in-memory patching ------------------------------------------------
+
+    def _apply_patch(
+        self,
+        module_name: str,
+        source: str,
+        *,
+        rebind: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Load ``source`` for ``module_name`` and rebind its live classes.
+
+        Nothing is written to disk. Compiling and loading the module body are
+        all-or-nothing: on any error the live classes are left untouched. With
+        ``rebind=False`` module-level names are updated but class attributes
+        are only reported, not replaced.
+        """
+        started = time.perf_counter()
+        warnings: list[str] = []
+        base: dict[str, Any] = {
+            "module": module_name,
+            "compile_ok": False,
+            "applied": False,
+            "revision": self._revisions.get(module_name, 0),
+            "classes": {},
+            "module_names": {"added": [], "changed": []},
+            "warnings": warnings,
+            "duration_ms": 0.0,
+            "undo_depth": len(self._undo.get(module_name, ())),
+        }
+
+        live = sys.modules.get(module_name)
+        if live is None:
+            return {
+                **base,
+                "error": "module_not_loaded",
+                "message": f"module {module_name!r} is not loaded",
+                "loaded_project_modules": sorted(
+                    name for name, _ in self._project_modules()
+                ),
+                "duration_ms": _elapsed_ms(started),
+            }
+
+        filename = getattr(live, "__file__", None) or f"<{module_name}>"
+        try:
+            compiled = compile(source, filename, "exec")
+        except SyntaxError as exc:
+            return {
+                **base,
+                "error": "syntax_error",
+                "message": exc.msg,
+                "lineno": exc.lineno,
+                "offset": exc.offset,
+                "duration_ms": _elapsed_ms(started),
+            }
+        except Exception as exc:  # e.g. ValueError for a NUL byte in source
+            return {
+                **base,
+                "error": f"{type(exc).__name__}: {exc}",
+                "duration_ms": _elapsed_ms(started),
+            }
+
+        namespace = dict(live.__dict__)
+        namespace["__name__"] = module_name
+        try:
+            exec(compiled, namespace)  # noqa: S102
+        except BaseException as exc:  # noqa: BLE001 - report, never crash
+            warnings.append(
+                "the module body raised; module-level side effects may have "
+                "run again"
+            )
+            return {
+                **base,
+                # Compilation succeeded; only loading the body failed.
+                "compile_ok": True,
+                "error": f"{type(exc).__name__}: {exc}",
+                "traceback": _clip(_format_exception(exc), TRACEBACK_LIMIT)[0],
+                "duration_ms": _elapsed_ms(started),
+            }
+
+        # The body was exec'd into a *copy* of the live module, so every class
+        # it redeclares is a second object while the live class keeps its
+        # identity below. Map each staged redeclaration to the live class it
+        # stands in for, so a new subclass can be re-based onto the live class
+        # instead of inheriting the discarded staged implementation. Built
+        # before ``preserved_classes`` rewrites ``namespace``.
+        staged_to_live: dict[int, type] = {}
+        # A module constant such as ``DEFAULT_STATE = State.IDLE`` captures a
+        # *staged* member while the live enum class keeps its own. Map every
+        # staged member id to the live member so published values (module
+        # names, class defaults, function defaults) still compare true.
+        staged_enum_members: dict[int, Any] = {}
+        # The ``preserved_classes`` pass below drops the staged classes from
+        # ``namespace``; pinning their members here keeps their ids from being
+        # recycled while this patch still uses the mapping.
+        staged_enum_objects: list[Any] = []
+        for name, obj in namespace.items():
+            if not isinstance(obj, type):
+                continue
+            if getattr(obj, "__module__", None) != module_name:
+                continue
+            live_class = live.__dict__.get(name)
+            if isinstance(live_class, type):
+                self._map_staged_class(
+                    obj,
+                    live_class,
+                    module_name,
+                    staged_to_live,
+                    staged_enum_members,
+                    staged_enum_objects,
+                )
+
+        # Only a successful load justifies replacing the cached source: the
+        # patched functions (and their tracebacks) now come from it. Keep the
+        # previous entry so revert can put the old source back. A dry run
+        # applies nothing, so it must not touch the cache either.
+        previous_source_cache = linecache.cache.get(filename, _MISSING)
+        if not dry_run:
+            self._register_source(source, filename)
+        linecache_snapshot = (filename, previous_source_cache)
+
+        plans: list[tuple[str, type, dict[str, Any], list[str], list[str]]] = []
+        classes: dict[str, dict[str, list[str]]] = {}
+        skipped_classes: list[str] = []
+        # Classes the patch *adds* inside an existing class. They are rebound
+        # as ordinary members, but first need the same re-base/retarget
+        # preparation a new module-level class gets.
+        new_nested_classes: list[tuple[str, type]] = []
+        for name, obj in namespace.items():
+            if name.startswith("__") or not isinstance(obj, type):
+                continue
+            live_class = live.__dict__.get(name)
+            if not isinstance(live_class, type):
+                continue
+            self._plan_class(
+                name,
+                live_class,
+                obj,
+                module_name,
+                live,
+                classes,
+                plans,
+                warnings,
+                skipped_classes,
+                new_nested_classes,
+            )
+
+        if skipped_classes:
+            warnings.append(
+                "skipped class(es) not defined by the target module (live "
+                "classes kept): " + ", ".join(sorted(skipped_classes))
+            )
+
+        # Rebound functions keep this namespace as their ``__globals__``. Point
+        # every shared class name at the live class so ``isinstance(x, Cls)``
+        # and ``x is State.IDLE`` compare against classes instances really have.
+        preserved_classes: list[str] = []
+        for name, live_value in list(live.__dict__.items()):
+            if name.startswith("__") or not isinstance(live_value, type):
+                continue
+            new_value = namespace.get(name, _MISSING)
+            if new_value is live_value:
+                continue
+            if not isinstance(new_value, type) or (
+                getattr(new_value, "__module__", None) != module_name
+            ):
+                preserved_classes.append(name)
+            namespace[name] = live_value
+        if preserved_classes:
+            warnings.append(
+                "live class name(s) preserved (the patch redefined them as "
+                "something other than a class defined by this module): "
+                + ", ".join(sorted(preserved_classes))
+            )
+
+        module_updates: dict[str, Any] = {}
+        module_names: dict[str, list[str]] = {"added": [], "changed": []}
+        for name, value in namespace.items():
+            if name.startswith("__"):
+                continue
+            live_value = live.__dict__.get(name, _MISSING)
+            if isinstance(value, type):
+                # A class the patch *imports* (``from collections import
+                # Counter``) is an ordinary module-level binding for rebound
+                # code, which uses the live module dict as ``__globals__``:
+                # leaving it in the discarded staging namespace would raise
+                # ``NameError`` on the first call and the guard would swallow
+                # it into a silent ``None``. It is deliberately not retargeted
+                # or guarded -- its methods belong to another module and must
+                # not be rewritten. A name that already holds a live class
+                # keeps the live class identity (handled above); a class this
+                # module defines is installed by ``new_classes`` below.
+                if isinstance(live_value, type):
+                    continue
+                if getattr(value, "__module__", None) == module_name:
+                    continue
+            # The enum class keeps its live identity, so a constant holding a
+            # staged member must be published as the live member instead.
+            value = self._remap_enum_values(value, staged_enum_members)
+            if live_value is not _MISSING:
+                if live_value is value:
+                    continue
+                if isinstance(live_value, type):
+                    # Never replace a live class name with a non-class.
+                    continue
+                module_names["changed"].append(name)
+            else:
+                module_names["added"].append(name)
+            module_updates[name] = value
+
+        # A class the patch *defines* is a module-level addition when the live
+        # module has no class of that name. Leaving it to the discarded
+        # namespace would make it unreachable, so a rebounded method calling it
+        # would raise ``NameError`` and the guard would swallow that into a
+        # silent ``None``. Imported classes take the module-name path above;
+        # names that already hold a live class take the live-class-identity
+        # path instead; a name that held a non-class value is replaced, and
+        # reported as changed.
+        new_classes: dict[str, type] = {}
+        for name, value in namespace.items():
+            if name.startswith("__") or not isinstance(value, type):
+                continue
+            if getattr(value, "__module__", None) != module_name:
+                continue
+            live_value = live.__dict__.get(name, _MISSING)
+            if isinstance(live_value, type):
+                continue
+            new_classes[name] = value
+            if live_value is _MISSING:
+                module_names["added"].append(name)
+            else:
+                module_names["changed"].append(name)
+        module_names["added"].sort()
+        module_names["changed"].sort()
+
+        # A new class derived from a redeclared base still points at the staged
+        # base object; re-base it onto the live class before publishing. A base
+        # the patch itself adds, or an imported one, is left alone. Re-basing
+        # can fail on a layout conflict; refuse the whole patch then, because
+        # publishing the class with the wrong base would silently split the
+        # hierarchy.
+        rebase_failures: list[tuple[str, type, type, BaseException]] = []
+        for name, value in new_classes.items():
+            self._rebase_staged_classes(
+                value, staged_to_live, module_name, rebase_failures, prefix=name
+            )
+        # A class the patch adds inside an existing class is new in the same
+        # way, but it is published by the member rebind below rather than as a
+        # module name. Prepare it identically before anything live is touched:
+        # its bases may still name the discarded staged classes, and a layout
+        # conflict must still refuse the whole patch.
+        for label, value in new_nested_classes:
+            self._rebase_staged_classes(
+                value, staged_to_live, module_name, rebase_failures, prefix=label
+            )
+        if rebase_failures:
+            cls_label, staged_base, live_base, exc = rebase_failures[0]
+            # Nothing was applied, so a traceback from live code must keep
+            # quoting the old source rather than this refused one.
+            if not dry_run:
+                if previous_source_cache is _MISSING:
+                    linecache.cache.pop(filename, None)
+                else:
+                    linecache.cache[filename] = previous_source_cache
+            return {
+                **base,
+                "compile_ok": True,
+                "error": "class_rebase_failed",
+                "message": (
+                    f"class {cls_label!r} cannot inherit the live class "
+                    f"{live_base.__name__!r} instead of the staged class "
+                    f"{staged_base.__name__!r}: {type(exc).__name__}: {exc}"
+                ),
+                "warnings": warnings,
+                "duration_ms": _elapsed_ms(started),
+            }
+
+        # These class objects are new (nothing in the live module holds them
+        # yet), so retargeting their members in place is safe. Without it their
+        # methods keep the staged namespace as ``__globals__`` and ``global X``
+        # would split module state exactly as it did for rebound methods.
+        # One plan rebuilds the whole patch's function graph, so a decorated
+        # method and the wrapper that captured it are rebuilt together and a
+        # shared cell stays shared across members, classes and module names.
+        plan = _FunctionRebuilder(namespace, live.__dict__, staged_enum_members)
+        new_class_problems: list[str] = []
+        for name, value in new_classes.items():
+            self._retarget_class_globals(
+                value,
+                module_name,
+                namespace,
+                live.__dict__,
+                staged_enum_members,
+                new_class_problems,
+                prefix=name,
+                plan=plan,
+            )
+        for label, value in new_nested_classes:
+            self._retarget_class_globals(
+                value,
+                module_name,
+                namespace,
+                live.__dict__,
+                staged_enum_members,
+                new_class_problems,
+                prefix=label,
+                plan=plan,
+            )
+        if new_class_problems:
+            warnings.append(
+                "new class member(s) not retargeted to the live module globals "
+                "(nested shape not supported): "
+                + ", ".join(sorted(new_class_problems))
+            )
+
+        if not dry_run:
+            undo_classes: dict[str, dict[str, Any]] = {}
+            module_undo: dict[str, Any] = {}
+            try:
+                if rebind:
+                    for cls_name, live_class, new_members, added, changed in plans:
+                        undo_members = undo_classes.setdefault(cls_name, {})
+                        for member in added + changed:
+                            # Read the old value before overwriting it.
+                            old_value = live_class.__dict__.get(member, _MISSING)
+                            undo_members[member] = old_value
+                            if member in changed:
+                                old_function = self._function_of(old_value)
+                                if old_function is not None:
+                                    bound = self._count_bound_methods(old_function)
+                                    if bound:
+                                        warnings.append(
+                                            f"{bound} bound-method references still "
+                                            "use the previous implementation of "
+                                            f"{cls_name}.{member}"
+                                        )
+                            retargeted = self._retarget_globals(
+                                self._remap_enum_values(
+                                    new_members[member], staged_enum_members
+                                ),
+                                namespace,
+                                live.__dict__,
+                                staged_enum_members,
+                                plan=plan,
+                            )
+                            if (
+                                member in LOOP_METHOD_NAMES
+                                and isinstance(retargeted, types.FunctionType)
+                                and live_class in type(self._robot).__mro__
+                            ):
+                                # A patch must not downgrade a loop callback to
+                                # the generic guard: ``robotPeriodic`` services a
+                                # request from its exception path so a body that
+                                # raises before ``periodic()`` cannot freeze
+                                # ``Beat``. The fresh wrapper replaces the old
+                                # guard, so no second layer stacks.
+                                installed = self._guard_loop_method(
+                                    member, retargeted
+                                )
+                            else:
+                                installed = self._guard_attribute(retargeted)
+                            setattr(live_class, member, installed)
+                for name, value in module_updates.items():
+                    module_undo[name] = live.__dict__.get(name, _MISSING)
+                    if isinstance(value, types.FunctionType):
+                        # A module-level entry point must swallow, and it must
+                        # read and write the live module globals rather than
+                        # the staged copy. Retarget every function actually
+                        # published here, not only the ones whose __module__ is
+                        # this module: a decorator from another module can
+                        # close over a staged function without functools.wraps,
+                        # leaving the wrapper's __module__ pointing at its home
+                        # module. Guard a same-module entry point or a wrapper
+                        # that really changed; an untouched imported function
+                        # keeps its identity and is not guarded.
+                        retargeted = self._retarget_globals(
+                            value,
+                            namespace,
+                            live.__dict__,
+                            staged_enum_members,
+                            plan=plan,
+                        )
+                        same_module = (
+                            getattr(value, "__module__", None) == module_name
+                        )
+                        if retargeted is not value or same_module:
+                            value = self._guard(retargeted)
+                        else:
+                            value = retargeted
+                    live.__dict__[name] = value
+                for name, value in new_classes.items():
+                    # Deliberately *not* guarded: before patched functions were
+                    # retargeted to the live globals these helper-class methods
+                    # were reachable and unguarded, and wrapping them would
+                    # change the swallow contract for code that is never
+                    # rebound onto a live class.
+                    module_undo[name] = live.__dict__.get(name, _MISSING)
+                    live.__dict__[name] = value
+            except BaseException as exc:  # noqa: BLE001 - report, never crash
+                self._record_error(exc)
+                self._push_undo(
+                    module_name, undo_classes, module_undo, linecache_snapshot
+                )
+                self._touch_undo_order(module_name)
+                return {
+                    **base,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "warnings": warnings
+                    + [
+                        "applying the patch failed partway; revert restores the "
+                        "bindings that were changed"
+                    ],
+                    "duration_ms": _elapsed_ms(started),
+                    "undo_depth": len(self._undo.get(module_name, ())),
+                }
+            self._push_undo(
+                module_name, undo_classes, module_undo, linecache_snapshot
+            )
+            self._touch_undo_order(module_name)
+            self._revisions[module_name] = base["revision"] + 1
+
+        return {
+            **base,
+            "compile_ok": True,
+            "applied": not dry_run,
+            "revision": self._revisions.get(module_name, 0),
+            "classes": classes,
+            "module_names": module_names,
+            "warnings": warnings,
+            "duration_ms": _elapsed_ms(started),
+            "undo_depth": len(self._undo.get(module_name, ())),
+        }
+
+    def _map_staged_class(
+        self,
+        staged: type,
+        live_class: type,
+        module_name: str,
+        staged_to_live: dict[int, type],
+        staged_enum_members: dict[int, Any],
+        staged_enum_objects: list[Any],
+    ) -> None:
+        """Record ``staged`` and its nested classes as standing in for the live ones.
+
+        The module body builds fresh copies of every class it redeclares while
+        the live classes keep their identity. Mapping each staged class object
+        to the live class it replaces lets a new subclass be re-based and lets
+        every staged enum member in a captured value be remapped. A nested
+        class is just a class-valued attribute, so the mapping descends into
+        it exactly like the top-level pass. An object already mapped (an alias
+        to a class handled earlier) is left alone.
+        """
+        if id(staged) in staged_to_live:
+            return
+        staged_to_live[id(staged)] = live_class
+        if isinstance(live_class, enum.EnumMeta):
+            staged_members = getattr(staged, "__members__", {})
+            for member_name, live_member in live_class.__members__.items():
+                staged_member = staged_members.get(member_name, _MISSING)
+                if staged_member is not _MISSING:
+                    staged_enum_objects.append(staged_member)
+                    staged_enum_members[id(staged_member)] = live_member
+        for name, value in staged.__dict__.items():
+            if not isinstance(value, type):
+                continue
+            if getattr(value, "__module__", None) != module_name:
+                continue
+            live_nested = live_class.__dict__.get(name)
+            if not isinstance(live_nested, type):
+                continue
+            self._map_staged_class(
+                value,
+                live_nested,
+                module_name,
+                staged_to_live,
+                staged_enum_members,
+                staged_enum_objects,
+            )
+
+    def _plan_class(
+        self,
+        path: str,
+        live_class: type,
+        staged: type,
+        module_name: str,
+        live: types.ModuleType,
+        classes: dict[str, dict[str, list[str]]],
+        plans: list[tuple[str, type, dict[str, Any], list[str], list[str]]],
+        warnings: list[str],
+        skipped_classes: list[str],
+        new_nested_classes: list[tuple[str, type]],
+    ) -> None:
+        """Plan the rebinds that keep ``live_class`` while adopting ``staged``.
+
+        ``path`` is the dotted report name: ``Controller`` at module level and
+        ``Controller.State`` for a class nested in one. A member that is a
+        class defined by this module on both sides is a nested class, not a
+        rebind: it is planned recursively (so the live nested class keeps its
+        identity and existing instances stay compatible) and excluded from the
+        parent's report and rebind lists. A class-valued member with no live
+        counterpart is an ordinary addition and stays a plain rebind, but is
+        also appended to ``new_nested_classes`` so it gets the re-base and
+        globals retarget a new module-level class gets.
+        """
+        if staged is live_class:
+            # Seeded from the live module and untouched by this source.
+            return
+        # Only classes defined by this module: a name that now aliases a
+        # library class must not be mistaken for a patch of the live class.
+        if (
+            getattr(staged, "__module__", None) != module_name
+            or getattr(live_class, "__module__", None) != module_name
+        ):
+            skipped_classes.append(path)
+            return
+
+        nested = sorted(
+            name
+            for name, staged_value in staged.__dict__.items()
+            if isinstance(staged_value, type)
+            and isinstance(live_class.__dict__.get(name), type)
+            and getattr(staged_value, "__module__", None) == module_name
+            and getattr(live_class.__dict__.get(name), "__module__", None)
+            == module_name
+        )
+        # A module-defined class with no live counterpart of that name is a new
+        # nested class. It is *not* preserved (there is nothing to preserve),
+        # so it stays in the rebind lists, but it must be prepared like a new
+        # module-level class before its parent is mutated.
+        for name, staged_value in staged.__dict__.items():
+            if not isinstance(staged_value, type):
+                continue
+            if getattr(staged_value, "__module__", None) != module_name:
+                continue
+            if isinstance(live_class.__dict__.get(name), type):
+                continue
+            if staged_value is live_class or staged_value is live.__dict__.get(name):
+                # An alias to a class that is still live needs no preparation.
+                continue
+            new_nested_classes.append((f"{path}.{name}", staged_value))
+        for name in nested:
+            self._plan_class(
+                f"{path}.{name}",
+                live_class.__dict__[name],
+                staged.__dict__[name],
+                module_name,
+                live,
+                classes,
+                plans,
+                warnings,
+                skipped_classes,
+                new_nested_classes,
+            )
+
+        def without_nested(members: dict[str, Any]) -> dict[str, Any]:
+            return {
+                name: value for name, value in members.items() if name not in nested
+            }
+
+        # An Enum class cannot have its members rebound: ``setattr`` raises
+        # ``AttributeError: cannot reassign member`` and its bookkeeping
+        # entries (``_member_map_``, ``_value2member_map_``, ...) would
+        # corrupt the enum. Plan only what a patch may replace — methods,
+        # static/class methods and properties — and report the enum
+        # members that were redeclared but cannot be applied.
+        is_enum = isinstance(live_class, enum.EnumMeta)
+        # ``__slots__`` fixes the instance layout when the class is
+        # created. Redeclaring it cannot change that layout, so rebinding
+        # it would only lie about the class; report the difference instead.
+        if live_class.__dict__.get("__slots__", _MISSING) != staged.__dict__.get(
+            "__slots__", _MISSING
+        ):
+            warnings.append(
+                "__slots__ changes are not applied (layout is fixed at "
+                f"class creation): {path}"
+            )
+        members_of = self._rebindable_members if is_enum else self._class_members
+        if is_enum:
+            live_enum_members = getattr(live_class, "__members__", {})
+            new_enum_members = getattr(staged, "__members__", {})
+            redeclared = sorted(
+                member_name
+                for member_name, member in new_enum_members.items()
+                if live_enum_members.get(member_name) is not member
+            )
+            missing = sorted(
+                member_name
+                for member_name in live_enum_members
+                if member_name not in new_enum_members
+            )
+            if redeclared:
+                warnings.append(
+                    f"{path}: enum member(s) redeclared but not applied (a "
+                    "runtime patch cannot add, replace or remove enum "
+                    "members): " + ", ".join(redeclared)
+                )
+            if missing:
+                warnings.append(
+                    f"{path}: enum member(s) missing from the patched source "
+                    "but still live (a runtime patch cannot remove members): "
+                    + ", ".join(missing)
+                )
+        # The report names public members only, but dunders such as
+        # ``__init__`` must still be rebound or new instances keep the old
+        # behaviour.
+        report_old = without_nested(members_of(live_class))
+        report_new = without_nested(members_of(staged))
+        old_members = without_nested(members_of(live_class, include_dunder=True))
+        new_members = without_nested(members_of(staged, include_dunder=True))
+        added = sorted(k for k in report_new if k not in report_old)
+        changed = sorted(
+            k
+            for k in report_new
+            if k in report_old and report_new[k] is not report_old[k]
+        )
+        removed = sorted(k for k in report_old if k not in report_new)
+        classes[path] = {"added": added, "changed": changed, "removed": removed}
+        rebind_added = sorted(k for k in new_members if k not in old_members)
+        rebind_changed = sorted(
+            k
+            for k in new_members
+            if k in old_members and new_members[k] is not old_members[k]
+        )
+        plans.append((path, live_class, new_members, rebind_added, rebind_changed))
+
+    def _revert(self, module_name: str | None = None) -> dict[str, Any]:
+        """Restore the bindings captured by the most recent ``patch``."""
+        if module_name is None:
+            for candidate in reversed(self._undo_order):
+                if self._undo.get(candidate):
+                    module_name = candidate
+                    break
+
+        depths = {name: len(stack) for name, stack in self._undo.items()}
+        if module_name is None:
+            return {"modules": [], "undo_depth": depths}
+        stack = self._undo.get(module_name)
+        if not stack:
+            return {"modules": [], "undo_depth": depths}
+
+        live = sys.modules.get(module_name)
+        if live is None:
+            return {
+                "modules": [],
+                "undo_depth": depths,
+                "error": "module_not_loaded",
+                "message": f"module {module_name!r} is not loaded; nothing restored",
+            }
+
+        record = stack.pop()
+        for cls_name, members in record.get("classes", {}).items():
+            live_class = self._resolve_live_class(live, cls_name)
+            if live_class is None:
+                continue
+            for member, old_value in members.items():
+                if old_value is _MISSING:
+                    try:
+                        delattr(live_class, member)
+                    except AttributeError:
+                        pass
+                else:
+                    setattr(live_class, member, old_value)
+        for name, old_value in record.get("module_names", {}).items():
+            if old_value is _MISSING:
+                live.__dict__.pop(name, None)
+            else:
+                live.__dict__[name] = old_value
+
+        cached = record.get("linecache")
+        if cached is not None:
+            cached_filename, previous = cached
+            if previous is _MISSING:
+                linecache.cache.pop(cached_filename, None)
+            else:
+                linecache.cache[cached_filename] = previous
+
+        return {
+            "modules": [module_name],
+            "undo_depth": {name: len(stack_) for name, stack_ in self._undo.items()},
+        }
+
+    @staticmethod
+    def _resolve_live_class(module: types.ModuleType, path: str) -> type | None:
+        """Resolve a dotted class path (``Outer`` or ``Outer.Inner``) live.
+
+        Undo records nested classes by their dotted report name, so the name
+        has to be walked component by component from the module object. Only a
+        final ``type`` is accepted; anything else means the class is gone and
+        there is nothing to restore.
+        """
+        obj: Any = module
+        for part in path.split("."):
+            if not part:
+                return None
+            obj = getattr(obj, part, _MISSING)
+            if obj is _MISSING:
+                return None
+        return obj if isinstance(obj, type) else None
+
+    # Descriptors that encode a class's fixed layout: slot descriptors
+    # (``types.MemberDescriptorType``) and the ``__dict__``/``__weakref__``
+    # accessors (``types.GetSetDescriptorType``). A staged class always gets
+    # fresh ones, so rebinding them would point the live class at the discarded
+    # class's storage and break existing instances on their next slot access.
+    LAYOUT_DESCRIPTORS = (types.MemberDescriptorType, types.GetSetDescriptorType)
+
+    @classmethod
+    def _class_members(
+        cls, live_class: type, *, include_dunder: bool = False
+    ) -> dict[str, Any]:
+        return {
+            name: value
+            for name, value in live_class.__dict__.items()
+            if name not in ("__dict__", "__weakref__", "__slots__")
+            and not isinstance(value, cls.LAYOUT_DESCRIPTORS)
+            and (include_dunder or not name.startswith("__"))
+        }
+
+    def _rebindable_members(
+        self, cls: type, *, include_dunder: bool = False
+    ) -> dict[str, Any]:
+        """Class-dict entries a runtime patch may replace.
+
+        Enum members and enum bookkeeping are not methods, so filtering
+        through here keeps them out of a patch plan: rebinding a member raises
+        ``AttributeError`` and rebinding a bookkeeping entry can corrupt the
+        enum. ``EnumMeta`` injects ``_generate_next_value_`` into every enum
+        class; it is machinery, not a user method, so it is never planned.
+        """
+        return {
+            name: value
+            for name, value in self._class_members(
+                cls, include_dunder=include_dunder
+            ).items()
+            if name != "_generate_next_value_"
+            and isinstance(
+                value, (types.FunctionType, staticmethod, classmethod, property)
+            )
+        }
+
+    @classmethod
+    def _remap_enum_values(
+        cls,
+        value: Any,
+        mapping: dict[int, Any],
+        seen: dict[int, Any] | None = None,
+        depth: int = 0,
+    ) -> Any:
+        """Swap staged enum members in ``value`` for their live counterparts.
+
+        A patch body creates fresh members of the staged copies of this
+        module's enum classes, while the patch keeps the live classes (and
+        their members). A module constant or class default that captured a
+        staged member would compare unequal to ``State.IDLE`` afterwards --
+        enum equality is identity -- so published values are rewritten to the
+        live member. Lists, tuples, sets, frozensets and dicts (keys and
+        values) are rebuilt recursively, never mutated. ``mapping`` is empty
+        for a patch with no enum redeclarations.
+        """
+        if not mapping:
+            return value
+        replacement = mapping.get(id(value), _MISSING)
+        if replacement is not _MISSING:
+            return replacement
+        if not isinstance(value, (list, tuple, set, frozenset, dict)):
+            return value
+        if depth >= ENUM_REMAP_DEPTH:
+            return value
+        if seen is None:
+            seen = {}
+        # Registered before descending so a self-referencing container
+        # terminates; the back-reference keeps the original container.
+        if id(value) in seen:
+            return seen[id(value)]
+        seen[id(value)] = value
+        if isinstance(value, dict):
+            pairs = [
+                (
+                    cls._remap_enum_values(key, mapping, seen, depth + 1),
+                    cls._remap_enum_values(item, mapping, seen, depth + 1),
+                )
+                for key, item in value.items()
+            ]
+            if all(
+                new_key is key and new_item is item
+                for (key, item), (new_key, new_item) in zip(value.items(), pairs)
+            ):
+                return value
+            rebuilt: Any = dict(pairs)
+        else:
+            items = [
+                cls._remap_enum_values(item, mapping, seen, depth + 1)
+                for item in value
+            ]
+            if all(new_item is item for item, new_item in zip(value, items)):
+                return value
+            if isinstance(value, list):
+                rebuilt = list(items)
+            elif isinstance(value, tuple):
+                rebuilt = tuple(items)
+            elif isinstance(value, set):
+                rebuilt = set(items)
+            else:
+                rebuilt = frozenset(items)
+        seen[id(value)] = rebuilt
+        return rebuilt
+
+    @classmethod
+    def _retarget_globals(
+        cls,
+        value: Any,
+        staged_globals: dict[str, Any],
+        live_globals: dict[str, Any],
+        enum_members: dict[int, Any] | None = None,
+        *,
+        plan: _FunctionRebuilder | None = None,
+    ) -> Any:
+        """Rebind a staged function graph to the live module namespace.
+
+        The module body is exec'd into ``dict(live.__dict__)``, so every
+        function it creates keeps that *copy* as ``__globals__``: ``global X``
+        in a patched method would update the copy and leave ``module.X``
+        behind, and ``module.X = ...`` elsewhere would be invisible to it.
+        ``__globals__`` is read-only, so the only fix is to reconstruct the
+        function around the live dict.
+
+        A decorated member is not one function: the installed wrapper closes
+        over the staged function (and may be defined by another module), so
+        ``_FunctionRebuilder`` follows closure cells and ``__wrapped__`` links
+        and rebuilds the graph. A function whose globals are not the staged
+        namespace -- a class member a library generated while creating the
+        class, such as a ``reprlib``-wrapped ``__repr__`` -- keeps its own
+        globals; it is rebuilt only if something it captured changed. Defaults
+        holding staged enum members are remapped to the live members so a
+        patched ``def f(self, state=State.IDLE)`` keeps comparing true.
+
+        ``plan`` is shared by one patch so a function referenced from several
+        members is rebuilt exactly once; a call without one builds its own.
+        """
+        rebuilder = plan or _FunctionRebuilder(
+            staged_globals, live_globals, enum_members
+        )
+        return rebuilder.retarget(value)
+
+    @classmethod
+    def _retarget_class_globals(
+        cls,
+        target: type,
+        module_name: str,
+        staged_globals: dict[str, Any],
+        live_globals: dict[str, Any],
+        enum_members: dict[int, Any],
+        problems: list[str],
+        *,
+        prefix: str = "",
+        plan: _FunctionRebuilder | None = None,
+    ) -> None:
+        """Point a newly defined class's members at the live module globals.
+
+        The patch body is exec'd into a *copy* of ``live.__dict__``, so every
+        function a class the patch defines keeps that copy as
+        ``__globals__``. Such a class is new (nothing live holds it), so
+        rebinding members in place is safe. Nested classes and all-class
+        tuples defined by this module are visited too; a shape that cannot be
+        retargeted is reported by name in ``problems`` rather than silently
+        left pointing at the staged copy.
+        """
+        for name, value in list(target.__dict__.items()):
+            if name in ("__dict__", "__weakref__"):
+                continue
+            label = f"{prefix}.{name}" if prefix else name
+            if isinstance(value, type):
+                if getattr(value, "__module__", None) == module_name:
+                    cls._retarget_class_globals(
+                        value,
+                        module_name,
+                        staged_globals,
+                        live_globals,
+                        enum_members,
+                        problems,
+                        prefix=label,
+                        plan=plan,
+                    )
+                continue
+            if isinstance(value, tuple) and any(
+                isinstance(item, type) for item in value
+            ):
+                nested = [item for item in value if isinstance(item, type)]
+                if len(nested) != len(value):
+                    problems.append(label)
+                    continue
+                for item in nested:
+                    if getattr(item, "__module__", None) == module_name:
+                        cls._retarget_class_globals(
+                            item,
+                            module_name,
+                            staged_globals,
+                            live_globals,
+                            enum_members,
+                            problems,
+                            prefix=label,
+                            plan=plan,
+                        )
+                continue
+            replacement = cls._retarget_globals(
+                cls._remap_enum_values(value, enum_members),
+                staged_globals,
+                live_globals,
+                enum_members,
+                plan=plan,
+            )
+            if replacement is value:
+                continue
+            try:
+                setattr(target, name, replacement)
+            except (AttributeError, TypeError) as exc:
+                problems.append(f"{label} ({type(exc).__name__})")
+
+    @classmethod
+    def _rebase_staged_classes(
+        cls,
+        target: type,
+        staged_to_live: dict[int, type],
+        module_name: str,
+        failures: list[tuple[str, type, type, BaseException]],
+        *,
+        prefix: str = "",
+        seen: set[int] | None = None,
+    ) -> None:
+        """Point a patch-defined class's staged bases at the live classes.
+
+        A class the patch adds is written against the classes the same source
+        declares, but those redeclarations are staged copies: the live classes
+        keep their identity and receive the rebinds. Without this, a new
+        subclass would inherit the discarded staged implementations and
+        ``issubclass(Child, Base)`` would be false. Bases naming another class
+        the patch adds (absent from live) or an imported class are untouched.
+        A base assignment that raises (incompatible layout) is recorded so the
+        patch can be refused instead of publishing the wrong hierarchy.
+        """
+        if seen is None:
+            seen = set()
+        if id(target) in seen:  # a class dict that references itself is legal
+            return
+        seen.add(id(target))
+        label = prefix or target.__name__
+        replacements = [
+            (base, staged_to_live[id(base)])
+            for base in target.__bases__
+            if id(base) in staged_to_live
+        ]
+        new_bases = tuple(
+            staged_to_live.get(id(base), base) for base in target.__bases__
+        )
+        if replacements and new_bases != target.__bases__:
+            try:
+                target.__bases__ = new_bases
+            except TypeError as exc:
+                failures.append(
+                    (label, replacements[0][0], replacements[0][1], exc)
+                )
+                return
+        for name, value in list(target.__dict__.items()):
+            if isinstance(value, type) and (
+                getattr(value, "__module__", None) == module_name
+            ):
+                cls._rebase_staged_classes(
+                    value,
+                    staged_to_live,
+                    module_name,
+                    failures,
+                    prefix=f"{label}.{name}",
+                    seen=seen,
+                )
+
+    @staticmethod
+    def _function_of(value: Any) -> Any:
+        if isinstance(value, types.FunctionType):
+            return value
+        if isinstance(value, (staticmethod, classmethod)):
+            inner = value.__func__
+            return inner if isinstance(inner, types.FunctionType) else None
+        return None
+
+    def _guard_attribute(self, value: Any) -> Any:
+        """Guard functions, without changing how static/class methods bind."""
+        if isinstance(value, types.FunctionType):
+            return self._guard(value)
+        if isinstance(value, staticmethod):
+            return staticmethod(self._guard(value.__func__))
+        if isinstance(value, classmethod):
+            return classmethod(self._guard(value.__func__))
+        return value
+
+    @staticmethod
+    def _count_bound_methods(old_function: Any) -> int:
+        """Best-effort count of bound-method objects holding the old function."""
+        count = 0
+        try:
+            referrers = gc.get_referrers(old_function)
+        except Exception:  # pragma: no cover - defensive
+            return 0
+        for referrer in referrers:
+            if (
+                isinstance(referrer, types.MethodType)
+                and referrer.__self__ is not None
+                and referrer.__func__ is old_function
+            ):
+                count += 1
+        return count
+
+    def _push_undo(
+        self,
+        module_name: str,
+        classes: dict[str, dict[str, Any]],
+        module_names: dict[str, Any],
+        linecache_snapshot: tuple[str, Any] | None = None,
+    ) -> None:
+        stack = self._undo.setdefault(module_name, [])
+        stack.append(
+            {
+                "classes": classes,
+                "module_names": module_names,
+                "linecache": linecache_snapshot,
+            }
+        )
+        if len(stack) > UNDO_LIMIT:
+            del stack[: len(stack) - UNDO_LIMIT]
+
+    def _touch_undo_order(self, module_name: str) -> None:
+        if module_name in self._undo_order:
+            self._undo_order.remove(module_name)
+        self._undo_order.append(module_name)
