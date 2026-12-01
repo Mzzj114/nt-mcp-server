@@ -18,3 +18,5 @@ build/
 dist/
 *.egg-info/
 .superpowers/
+
+logs/
