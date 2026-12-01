@@ -18,6 +18,7 @@ build-backend = "setuptools.build_meta"
 [project.scripts]
 nt-mcp-server = "nt_mcp_server:main"
 nt-recorder = "nt_mcp_server.nt_recorder:_sync_main"
+nt-debug-install = "nt_mcp_server.debug_install:main"
 
 [tool.setuptools]
 packages = ["nt_mcp_server"]

@@ -53,7 +53,39 @@ Wait a few seconds for the robot/sim to boot, then proceed with the chosen workf
 
 3. `nt_disconnect` — tear down the connection when finished.
 
-## 5. Wrap up
+## 5. Use the debug channel when topics are not enough
+
+`nt_write_topics` can only poke topics the robot program already reads, and `nt_read_topics` can only see what it already publishes. Reach for `nt_debug_*` when:
+
+- the behavior you need to test is behind a method call, not a topic;
+- you need live object state that no topic exposes;
+- the change is experimental, and a redeploy/restart would lose the state you are debugging.
+
+Stay with topic tools for setting an existing `/SmartDashboard/MCP/*` input or watching published telemetry. The debug channel needs `debug_agent.py` deployed and enabled on the robot; when it is missing, `nt_debug_status` reports `agent_not_installed`.
+
+1. `nt_debug_status` — is the agent present, is `/Debug/Beat` advancing, is a token required? This op is token-exempt, so it answers even when the others cannot.
+2. `nt_debug_inspect(target="robot.driver", members=True)` - confirm the API and signature before calling it.
+3. `nt_debug_run(code="...")` - execute in the agent's persistent namespace and read `result_repr`, `stdout`, `stderr`, `exception` and drained `logs`. This replaces writing a command to `/Debug/Cmd` by hand. Follow with `nt_debug_logs` to see exceptions the runtime guard swallowed in robot code.
+4. Make the permanent edit on the laptop and redeploy. The channel changes nothing on disk, so restarting the process resets every in-memory effect.
+
+### Failure vocabulary
+
+| `error`               | Meaning                                                     | What to do                                                                       |
+| --------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `agent_not_installed` | No `/Debug/Beat`; the agent is absent or disabled.          | Vendor `debug_agent.py`, wire it into `robot.py`, redeploy.                      |
+| `unauthorized`        | Token missing or different.                                 | Make the robot token and the MCP server's `NT_DEBUG_TOKEN` match.                |
+| `loop_stalled`        | `Beat` snapshots equal and no `ActiveRequest` named the request; inconclusive. | A retained `/Debug/Resp` matching the id is completion; `request_started` only proves entry; status/logs are clues. Restart only after confirming the loop is stuck. |
+| `still_running`       | A matching `ActiveRequest` (entry) or changed `Beat`; completion unknown. | Do not resend a `run`; a retained `/Debug/Resp` matching the id is completion. |
+| `request_too_large`   | The JSON request exceeded the 640 KB transport ceiling.     | Shorten the code: escaping quotes, backslashes, control chars or non-ASCII inflates the payload. |
+| `invalid_response`    | A retained `/Debug/Resp` value was not a JSON object.       | Treat it as a protocol fault, not an absent agent; it carries no `hint`/`beat_*`. |
+
+`busy` means another request is still executing. Every debug tool checks the connection first: when the NT client is not connected they return `{"connected": false, "error": "NT server disconnected"}`, so call `nt_connect` in that case. `not_connected` itself appears only in a connect/disconnect race.
+
+### Limits that change how you run code
+
+- `nt_debug_inspect` resolves and `repr`s live objects with no timeout; a blocking `__repr__` or `__getattr__` stalls the robot loop.
+
+## 6. Wrap up
 
 1. Summarize the results briefly.
 2. Ask the user to confirm.
