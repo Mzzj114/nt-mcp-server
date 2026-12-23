@@ -6,7 +6,6 @@ Recordings are stored on the MCP server host in `NT_RECORDINGS_DIR` (default `./
 
 ## 0. Produce a recording
 
-- `nt-recorder` CLI records until stopped or `--duration` elapses.
 - `nt_start_recording(prefixes=[...])` returns an ID immediately. Perform the test, then `nt_stop_recording(recording_id)` closes the file and returns its receipt without sample values.
 
 Stop the recording before analysis. Reuse the receipt's ID; discovery is unnecessary when the ID is already known. See `references/recording.md`.

@@ -198,7 +198,7 @@ it does not acknowledge execution of a command sent through another topic.
 | `nt_get_recording_info` | Return capture duration, NT event span, sample count, file metadata and a sorted topic list. `prefix`, `regex` and `wildcard` filter topic discovery; `topic_limit` defaults to 100 (maximum 1000). `topic_count` describes the whole file; `matching_topic_count`, `topics_returned` and `topics_truncated` describe discovery. `include_activity=True` adds per-topic `first_time`, `last_time`, `effective_hz`, `max_gap_seconds` and `last_change_age_seconds`. |
 | `nt_query_recording`    | Query selected topics. Returns `{recording_id, window, topics, rows, total_rows, truncated}`. Outputs: `samples`, `summary`, `windows` (contiguous activity intervals). Supports `start` (inclusive), `end` (exclusive), `last_seconds`, `sample_interval` and `time_basis="event"|"capture"`. |
 
-The offline directory defaults to `NT_RECORDINGS_DIR` or `./recordings`; `output_dir` overrides it. Omitting `recording_id` selects the most recently modified recording. Queries return the resolved ID. The MCP tools refuse to inspect a recording still being written by this server; a separate CLI recorder must also be stopped before analysis.
+The offline directory defaults to `NT_RECORDINGS_DIR` or `./recordings`; `output_dir` overrides it. Omitting `recording_id` selects the most recently modified recording. Queries return the resolved ID. The MCP tools refuse to inspect a recording still being written by this server.
 
 For one topic's history:
 
@@ -226,7 +226,7 @@ Initial snapshots carry `immediate: true` in NDJSON and sample queries. This cov
 
 `nt_start_recording` defaults to `max_bytes=104857600` (100 MiB of UTF-8 NDJSON, excluding the sidecar) and no row cap. Optionally set `max_rows` from 1 to 1,000,000. Capture stops at a limit or before a line would exceed it. An oversized first event leaves an empty file. The server logs the stop and sends a one-time `recording_warning` on the next MCP tool response (extra text for list results). Check `truncated`, `stop_reason` (`max_bytes` or `max_rows`) and `bytes_written` on the receipt. The sidecar also stores both limits and the optional `label`.
 
-The `nt-recorder` CLI remains available independently of MCP, including `--team N` for robot address lookup. Recordings are local to the server host; no robot-side changes are needed.
+Recordings are local to the server host; no robot-side changes are needed.
 
 ## Development
 
@@ -286,7 +286,6 @@ The exposed MCP surface changes from 20 to 16 tools. Restart the MCP server/clie
 | `nt_get_info(topic)`                                   | `nt_get_topic_info(topic)`                                                            |
 | `nt_subscribe(output="summary")` or `output="samples"` | `nt_sample(output=...)`; defaults to summary and has no file mode                     |
 | `nt_subscribe(output="file")`                          | `nt_start_recording(...)`, then `nt_stop_recording(recording_id)`                     |
-| `nt_get_history(topic, ...)`                           | `nt_query_recording(topics=[topic], ...)`; read `topics[topic]`                       |
 | `nt_subscribe_offline(format=...)`                     | `nt_query_recording(output=...)`                                                      |
 | `nt_list_topics_offline(...)`                          | `nt_get_recording_info(...)`; read `topics` and discovery counts                      |
 
@@ -295,7 +294,6 @@ Schemas describe every parameter and enforce output enums, absolute topic names,
 ### 0.2.0 — breaking changes
 
 - **`nt_subscribe` output rework:** the `format` parameter was removed and replaced by `output`, which defaults to `"file"`. Callers that passed `format=` must switch to `output=`. In `"file"` mode the response is a compact receipt (recording path, row count, topic list) with no sample values; inline modes (`"summary"`, `"samples"`) are bounded by `limit`, `max_rows`, and a 60,000-character ceiling.
-- **Offline tools return receipts:** `nt_get_history` now includes `rows` / `total_rows` / `truncated`; `nt_subscribe_offline` returns `{recording_id, topics, rows, total_rows, truncated}`. Clipping is never silent.
 - **`nt_connect` target guards:** an ambiguous target (both `team_number` and a non-default `server_ip`) is rejected before any state change, and re-targeting a running client is refused — call `nt_disconnect` first.
 - **`nt_connection_info` gained `target` and `version`:** `target` is the resolved connect target (`null` before the first connect); `version` is the installed package version.
 

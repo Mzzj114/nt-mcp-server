@@ -42,15 +42,15 @@ During the MK4i investigation, sign correlation tests gave contradictory results
 
 ## 4. Both NT3 and NT4 ports may be open
 
-FRC robots often have both NT3 (port 1735) and NT4 (port 5810) servers running simultaneously. The `nt-mcp-server` and `nt-recorder` both default to port 5810 (NT4). If you are connecting to a real robot and getting no data, verify you are hitting port 5810, not 1735.
+FRC robots often have both NT3 (port 1735) and NT4 (port 5810) servers running simultaneously. `nt-mcp-server` defaults to port 5810 (NT4). If you are connecting to a real robot and getting no data, verify you are hitting port 5810, not 1735.
 
 The NT4 protocol is the current standard and is what these tools speak. The NT3 port is there for legacy dashboard compatibility.
 
 ## 5. Never read a recording an active recorder is still writing
 
-The offline reader functions (`get_history`, `subscribe_offline`, `list_recordings`, etc.) have no writer-detection. They open the file, read what is there, and return. If a `Recorder` process is still appending lines, the reader may see a partial file: some lines are fully written, others are mid-write, and the file size is still growing.
+The offline reader functions (`subscribe_offline`, `list_recordings`, etc.) have no writer-detection. They open the file, read what is there, and return. If a `Recorder` process is still appending lines, the reader may see a partial file: some lines are fully written, others are mid-write, and the file size is still growing.
 
-The MCP tools `nt_get_recording_info` and `nt_query_recording` reject active recordings managed by that MCP server. This does not detect a separate CLI recorder, which must be stopped before analysis.
+The MCP tools `nt_get_recording_info` and `nt_query_recording` reject active recordings managed by that MCP server. Close any external writer before reading its file.
 
 This can produce truncated results, JSON parse errors, or silently incomplete data. Always stop the recorder before reading its output file. If you are using the detached-on-Windows pattern, run the stop command first.
 

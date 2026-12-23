@@ -1,40 +1,19 @@
-"""Standalone CLI recorder: writes NetworkTables value events to NDJSON.
-
-Not an MCP tool. Connects to an NT4 server via ``NTManager``, subscribes
-to a set of prefixes, and writes one JSON object per value event to a
-timestamped ``.ndjson`` file. Status diagnostics go to stderr; NDJSON
-goes only to the file.
-
-Exit codes: 0 clean, 1 connection failure, 2 disk/IO error.
-
-Usage::
-
-    uv run nt-recorder --prefixes /SmartDashboard/ --output-dir ./recordings
-    python -m nt_mcp_server.nt_recorder --team 254 --duration 30
-    python -m nt_mcp_server.nt_recorder --duration 0.1 --prefixes /SmartDashboard/ --output-dir tests/tmp_recordings
-"""
+"""Record NT4 events to NDJSON and read completed recordings offline."""
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import contextlib
 import datetime
-import fnmatch
 import json
 import math
 import os
-import re
-import signal
 import sys
 import time
 from typing import Any, Iterable, Iterator
 
-from .nt_manager import NTConnectError, NTManager, StreamDecimator
+from .nt_manager import NTManager, StreamDecimator
 from .nt_types import TopicSelector, summarize, timing_stats
-
-_CONNECT_TIMEOUT_SECONDS = 5.0
-_CONNECT_POLL_SECONDS = 0.05
 
 
 DEFAULT_MAX_BYTES = 100 * 1024 * 1024
@@ -241,22 +220,6 @@ class Recorder:
         return not self.truncated
 
 
-def _emit(quiet: bool, message: str) -> None:
-    """Print a status line to stderr unless quiet."""
-    if not quiet:
-        print(message, file=sys.stderr, flush=True)
-
-
-async def _wait_for_connection(manager: NTManager) -> bool:
-    """Poll connection_info up to _CONNECT_TIMEOUT_SECONDS."""
-    deadline = time.monotonic() + _CONNECT_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
-        if manager.connection_info()["connected"]:
-            return True
-        await asyncio.sleep(_CONNECT_POLL_SECONDS)
-    return manager.connection_info()["connected"]
-
-
 # --- Offline reader API -----------------------------------------------------
 # Synchronous readers for NDJSON recording files. No live NT connection.
 # Do NOT call these on a file currently being written by an active Recorder;
@@ -350,22 +313,6 @@ def _time_bounds(path: str, time_basis: str = "event") -> tuple[float, float] | 
     return min_time, max_time
 
 
-def _matches_filters(
-    topic: str,
-    prefix: str | None,
-    regex: str | None,
-    wildcard: str | None,
-) -> bool:
-    """Return True when ``topic`` matches all supplied filters."""
-    if prefix is not None and not topic.startswith(prefix):
-        return False
-    if regex is not None and not re.search(regex, topic):
-        return False
-    if wildcard is not None and not fnmatch.fnmatch(topic, wildcard):
-        return False
-    return True
-
-
 def _iso_timestamp(unix_time: float | None) -> str | None:
     """Return a UTC ISO-8601 string for a Unix timestamp."""
     if unix_time is None:
@@ -449,36 +396,6 @@ def list_recordings(output_dir: str = "./recordings") -> list[dict]:
         entries.append(entry)
     entries.sort(key=lambda r: r["modified"], reverse=True)
     return entries
-
-
-def list_topics(
-    recording_id: str | None = None,
-    output_dir: str = "./recordings",
-    prefix: str | None = None,
-    regex: str | None = None,
-    wildcard: str | None = None,
-) -> list[str]:
-    """List unique topic names in a recording, sorted.
-
-    If ``recording_id`` is ``None``, reads the most recent recording in
-    ``output_dir``. ``prefix``, ``regex`` and ``wildcard`` filters are
-    applied together. Missing file or empty recording returns ``[]``.
-    Malformed lines are skipped with a warning to stderr.
-
-    Note: do not call on a recording currently being written.
-    """
-    path = _resolve_recording(recording_id, output_dir)
-    if path is None:
-        return []
-    topics: set[str] = set()
-    for event in _iter_events(path):
-        topic = event.get("topic")
-        if not isinstance(topic, str):
-            continue
-        if not _matches_filters(topic, prefix, regex, wildcard):
-            continue
-        topics.add(topic)
-    return sorted(topics)
 
 
 def _default_basis(path: str | None) -> str:
@@ -707,107 +624,13 @@ def describe_window(
 
 
 def _meta_result(payload: Any, key: str, rows: int, total_rows: int) -> dict[str, Any]:
-    """Wrap a reader payload with visible-truncation metadata.
-
-    ``payload`` is the per-topic dict (``subscribe_offline``) or the
-    samples list (``get_history``); ``key`` names the field it is nested
-    under (``"samples"``, ``"summary"`` or ``"topics"``).
-    """
+    """Wrap a reader payload with visible-truncation metadata."""
     return {
         key: payload,
         "rows": rows,
         "total_rows": total_rows,
         "truncated": total_rows > rows,
     }
-
-
-def get_history(
-    topic: str,
-    recording_id: str | None = None,
-    output_dir: str = "./recordings",
-    start: float | str | None = None,
-    end: float | str | None = None,
-    last_seconds: float | None = None,
-    limit: int | None = None,
-    sample_interval: float | None = None,
-    format: str = "samples",
-    return_meta: bool = False,
-    time_basis: str | None = None,
-    window: dict[str, Any] | None = None,
-) -> list[dict] | dict:
-    """Return the event history for one topic.
-
-    Each entry is ``{"time": float, "value": jsonable}`` — same shape as
-    live ``nt_subscribe`` entries. ``start`` is inclusive (``time >= start``);
-    ``end`` is exclusive (``time < end``). ``last_seconds`` selects the most
-    recent N seconds. ``sample_interval`` decimates before ``limit`` caps
-    the retained samples, and
-    ``format="summary"`` returns min/max/mean/last.
-
-    Defaults to the window clock or capture when available, otherwise event.
-    ``time_basis="capture"`` uses each event's wall-clock ``capture_time``
-    and accepts ISO-8601 or ``+seconds`` bounds relative to capture start;
-    legacy recordings without capture timestamps are refused.
-
-    Missing file returns ``[]``. Malformed lines are skipped with a warning
-    to stderr.
-
-    ``window`` may carry an already-resolved window (as returned by
-    ``describe_window``); when supplied, its absolute ``start``/``end`` are
-    reused and no extra bounds scan is performed.
-
-    With ``return_meta=True`` the return value is
-    ``{"samples": [...] | "summary": {...}, "rows": int, "total_rows": int,
-    "truncated": bool, "window": {...}}`` instead: ``rows`` is the number of
-    entries actually returned, ``total_rows`` counts ALL matching events
-    (counted even past the ``limit`` clip), and ``truncated`` is
-    ``total_rows > rows``.
-    """
-    path = _resolve_recording(recording_id, output_dir)
-    time_basis = _reader_basis(path, time_basis, window)
-    if path is None:
-        if not return_meta:
-            return []
-        result = _meta_result([], "samples", 0, 0)
-        result["window"] = window or _empty_window(time_basis, start, end)
-        return result
-    if window is not None:
-        start, end = window.get("start"), window.get("end")
-    elif return_meta:
-        start, end, window = _resolve_window(
-            path, start, end, last_seconds, time_basis
-        )
-    else:
-        start, end = _apply_time_filter(
-            path, start, end, last_seconds, time_basis
-        )
-    events: list[dict] = []
-    total_rows = 0
-    decimator = StreamDecimator(
-        sample_interval=sample_interval if sample_interval and sample_interval > 0 else None
-    )
-    for t, event in _iter_timed_events(path, time_basis):
-        if event.get("topic") != topic:
-            continue
-        if start is not None and t < start:
-            continue
-        if end is not None and t >= end:
-            continue
-        total_rows += 1
-        if not decimator.keep(topic, event.get("value"), t):
-            continue
-        if limit is not None and len(events) >= limit:
-            continue
-        events.append(_sample(event, t))
-    rows = len(events)
-    if format == "summary":
-        events = summarize(events)
-    if return_meta:
-        key = "summary" if format == "summary" else "samples"
-        result = _meta_result(events, key, rows, total_rows)
-        result["window"] = window
-        return result
-    return events
 
 
 def get_recording_info(
@@ -1091,8 +914,8 @@ def subscribe_offline(
     ``start`` is inclusive, ``end`` is exclusive. ``last_seconds`` selects
     the most recent N seconds. If ``limit`` is given, it is applied per-topic
     after decimation (each topic gets at most ``limit`` retained entries).
-    ``sample_interval`` and
-    ``format="summary"`` behave like live ``nt_subscribe``. Missing file
+    ``sample_interval`` spaces retained events per topic.
+    ``format="summary"`` summarizes retained events. A missing file
     returns ``{}``. Malformed lines are skipped with a warning to stderr.
 
     Defaults to the window clock or capture when available, otherwise event.
@@ -1164,91 +987,3 @@ def subscribe_offline(
         result["window"] = window
         return result
     return out
-
-
-async def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Record NetworkTables value events to an NDJSON file.",
-    )
-    parser.add_argument("--server-ip", default="127.0.0.1")
-    parser.add_argument("--server-port", default=5810, type=int)
-    parser.add_argument("--team", default=None, type=int)
-    parser.add_argument("--identity", default="nt-recorder")
-    parser.add_argument("--prefixes", nargs="+", default=["/"])
-    parser.add_argument("--output-dir", default="./recordings")
-    parser.add_argument("--duration", default=None, type=float)
-    parser.add_argument("--quiet", action="store_true")
-    args = parser.parse_args()
-
-    manager = NTManager()
-    try:
-        _emit(
-            args.quiet,
-            f"connecting to NT server at {args.server_ip}:{args.server_port}...",
-        )
-        try:
-            manager.connect(
-                server_ip=args.server_ip,
-                server_port=args.server_port,
-                team_number=args.team,
-                identity=args.identity,
-            )
-        except NTConnectError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
-        if not await _wait_for_connection(manager):
-            print(
-                f"ERROR: failed to connect to NT server at "
-                f"{args.server_ip}:{args.server_port} within "
-                f"{_CONNECT_TIMEOUT_SECONDS:.0f}s",
-                file=sys.stderr,
-            )
-            return 1
-        _emit(args.quiet, "connected")
-
-        recorder = Recorder(
-            manager=manager,
-            output_dir=args.output_dir,
-            prefixes=args.prefixes,
-            duration=args.duration,
-            max_bytes=None,  # The standalone CLI runs until duration or signal.
-        )
-
-        # Signal handlers: best-effort. On Windows, loop.add_signal_handler
-        # raises NotImplementedError; rely on KeyboardInterrupt instead.
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
-                loop.add_signal_handler(sig, recorder.stop_event.set)
-            except (NotImplementedError, RuntimeError):
-                break
-
-        _emit(
-            args.quiet,
-            f"recording prefixes={args.prefixes} to {args.output_dir}/",
-        )
-        try:
-            path = await recorder.run()
-        except (IOError, OSError) as exc:
-            print(f"ERROR: disk/IO failure: {exc}", file=sys.stderr)
-            return 2
-        except KeyboardInterrupt:
-            _emit(args.quiet, "interrupted")
-            return 0
-        _emit(args.quiet, f"stopped; wrote {path}")
-    finally:
-        manager.disconnect()
-
-    return 0
-
-
-def _sync_main() -> None:
-    """Console-script entry point (sync wrapper around async main)."""
-    raise SystemExit(asyncio.run(main()))
-
-
-if __name__ == "__main__":
-    try:
-        sys.exit(asyncio.run(main()))
-    except KeyboardInterrupt:
-        sys.exit(0)

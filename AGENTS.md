@@ -6,7 +6,6 @@ MCP server exposing FRC NetworkTables (NT4) to AI agents. Reads/writes/monitors 
 
 ```powershell
 uv run nt-mcp-server          # stdio MCP server (equiv: python -m nt_mcp_server)
-uv run nt-recorder --prefixes /SmartDashboard/ --output-dir recordings   # standalone CLI, not an MCP tool
 ```
 
 Server runs on **stdio** — MCP clients (opencode) launch it via `opencode.jsonc` (`uv run nt-mcp-server`). It connects to `127.0.0.1:5810` by default. Live NT is optional; offline tools work without any connection.
@@ -17,7 +16,7 @@ Package `nt_mcp_server/` (the NT and recording layers stay strictly layered — 
 
 - `__init__.py` — FastMCP `mcp` instance + all 21 tool definitions. **Imports no ntcore.** Tools delegate to the module-level `manager = NTManager()`; the debug tools also construct `DebugClient(manager)`. Sync tools (`nt_write_topics`, `nt_disconnect`, etc.) are plain functions; read tools are `async`.
 - `nt_manager.py` — `NTManager`: pure NT4 client lifecycle + reads/writes/subscribe streams. No MCP/FastMCP imports. Lazy default instance via `ntcore.NetworkTableInstance.getDefault()`.
-- `nt_recorder.py` — two unrelated pieces: the `nt-recorder` CLI (argparse `main`), and the **synchronous offline NDJSON reader API** (`list_recordings`, `get_history`, `subscribe_offline`, `get_windows`, `describe_window`, …; readers take `return_meta=True` to add `rows`/`total_rows`/`truncated`/`window`; `get_recording_info(include_activity=True)` adds per-topic timing) used by the offline MCP tools.
+- `nt_recorder.py` — `Recorder` captures events for MCP and provides files for the **synchronous offline NDJSON reader API** (`list_recordings`, `subscribe_offline`, `get_windows`, `describe_window`, …; readers take `return_meta=True` to add `rows`/`total_rows`/`truncated`/`window`; `get_recording_info(include_activity=True)` adds per-topic timing) used by the offline MCP tools.
 - `nt_types.py` — value normalization (`to_jsonable`), homogeneous-list classification, summaries. Pure, no connection state.
 - `nt_structs.py` — decode packed WPILib structs and arrays using NTManager's schema lookup. Opaque bytes yield `{type_str, byte_length, reason}` markers.
 - `nt_debug.py` — `DebugClient`: the client half of the robot debug protocol — process-unique request ids, request/response correlation over `/Debug/Req`/`/Debug/Resp`, and the `Beat`/`ActiveRequest` timeout diagnosis. Imports `NTManager`; no FastMCP.

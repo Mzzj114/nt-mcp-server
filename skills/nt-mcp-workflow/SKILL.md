@@ -32,9 +32,6 @@ If neither mode is a perfect fit, use whichever tools best answer the user's que
 
 ## Capture telemetry
 
-Offline analysis needs a recording. Two ways to produce one, both writing the same NDJSON format:
-
-- `nt-recorder` CLI — a standalone process that records until stopped; best for long captures, background recording, or capturing before the agent connects. See `references/recording.md` for flags, detached startup on Windows, and shutdown.
 - `nt_start_recording` / `nt_stop_recording` — start immediately, perform the test, then stop to close the file and receive a compact receipt (`recording_id`, `path`, timing, `rows`, `topic_count`, ...) with no sample values. Discover topics with `nt_get_recording_info` and query values with `nt_query_recording` after stopping. Also covered in `references/recording.md`.
 
 For a brief inline observation, `nt_sample` returns summary statistics by default, or bounded raw rows with `output="samples"`. Use `nt_wait_for_value` for a single topic condition with an optional `match_value` or `wait_for_change=True`. The server exposes 21 tools; single and batch access both use `nt_read_topics` / `nt_write_topics`.

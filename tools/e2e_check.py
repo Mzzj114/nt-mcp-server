@@ -9,7 +9,7 @@ and run against an already-running sim/NT4 server on 5810 instead.
 
 Drives the real tool functions from ``nt_mcp_server`` directly — no
 stdio/JSON-RPC — and asserts the shipped response contracts: connect
-reports the resolved ``target``, the default ``nt_subscribe`` file
+reports the resolved ``target``, a recording
 capture returns a receipt with ``rows >= 1`` and no sample values, and
 an offline read of the produced recording exposes ``truncated`` /
 ``total_rows``. Prints PASS/FAIL per assertion and exits 0 only when
@@ -30,14 +30,16 @@ import time
 import ntcore
 
 from nt_mcp_server import (
-    manager,
     nt_connect,
     nt_connection_info,
-    nt_get,
-    nt_get_history,
+    nt_disconnect,
+    nt_get_recording_info,
+    nt_query_recording,
+    nt_read_topics,
+    nt_start_recording,
+    nt_stop_recording,
+    nt_write_topics,
     nt_list_topics,
-    nt_set,
-    nt_subscribe,
 )
 
 NUM_TOPIC = "/SmartDashboard/MCP_E2E_num"
@@ -45,8 +47,6 @@ NUM_VALUE = 3.5
 MARKER_TOPIC = "/SmartDashboard/MCP_E2E"
 MARKER_VALUE = 12345
 CHURN_TOPIC = "/SmartDashboard/MCP_E2E_churn"
-SUBSCRIBE_PREFIX = ["/SmartDashboard/"]
-SUBSCRIBE_DURATION_SECONDS = 2.0
 EXPECTED_TARGET = {"kind": "server", "server_ip": "127.0.0.1", "server_port": 5810}
 
 results: list[tuple[str, bool, str]] = []
@@ -67,7 +67,7 @@ async def _churn(topic: str, seconds: float) -> None:
     end = time.monotonic() + seconds
     value = True
     while time.monotonic() < end:
-        nt_set(topic, value)
+        nt_write_topics({topic: value})
         value = not value
         await asyncio.sleep(0.05)
 
@@ -93,7 +93,7 @@ async def main() -> int:
 
         # Setup for A2/A3: publish a harness-owned numeric topic through
         # the client so the assertions never depend on sim fixture content.
-        nt_set(NUM_TOPIC, NUM_VALUE)
+        nt_write_topics({NUM_TOPIC: NUM_VALUE})
 
         # A2: non-empty topic list containing the harness-owned topic.
         # The server's announcement of a client-published topic can lag
@@ -114,39 +114,25 @@ async def main() -> int:
             f"{len(topics)} topics; own-topic matches: {own_topics}",
         )
 
-        # A3: bare numeric value from nt_get.
-        get_result = await nt_get(NUM_TOPIC)
-        value = get_result.get("value") if isinstance(get_result, dict) else None
+        # Read the numeric value from the batch response.
+        get_result = await nt_read_topics([NUM_TOPIC])
+        value = get_result["values"].get(NUM_TOPIC)
         check(
-            f"nt_get({NUM_TOPIC!r}) returns bare numeric value",
-            _is_bare_number(value),
+            f"nt_read_topics returns the numeric value for {NUM_TOPIC!r}",
+            _is_bare_number(value) and value == NUM_VALUE,
             f"value={value!r} type={type(value).__name__}",
         )
 
         # A4: set marker and read it back.
-        set_result = nt_set(MARKER_TOPIC, MARKER_VALUE)
-        roundtrip = await nt_get(MARKER_TOPIC)
-        roundtrip_value = (
-            roundtrip.get("value") if isinstance(roundtrip, dict) else None
-        )
+        set_result = nt_write_topics({MARKER_TOPIC: MARKER_VALUE})
+        roundtrip = await nt_read_topics([MARKER_TOPIC])
+        roundtrip_value = roundtrip["values"].get(MARKER_TOPIC)
         check(
-            "nt_set marker topic and read it back",
-            set_result.get("ok") is True and roundtrip_value == MARKER_VALUE,
+            "write marker topic and read it back",
+            set_result["results"][MARKER_TOPIC] and roundtrip_value == MARKER_VALUE,
             f"set->{set_result}, get->{roundtrip_value!r} (expected {MARKER_VALUE})",
         )
 
-        # A5: subscribe samples at least once under /SmartDashboard/.
-        samples = await manager.subscribe(SUBSCRIBE_PREFIX, SUBSCRIBE_DURATION_SECONDS)
-        sample_count = sum(len(v) for v in samples.values())
-        check(
-            "subscribe captures at least 1 sample",
-            sample_count >= 1,
-            f"{sample_count} samples across {len(samples)} topics",
-        )
-
-        # A6 (new contract a): the resolved target is reported and matches
-        # the requested server/port, in both the connect response and
-        # connection_info.
         check(
             "connect reports resolved target 127.0.0.1:5810",
             connect_result.get("connected") is True
@@ -156,22 +142,17 @@ async def main() -> int:
             f"info target={info.get('target')}",
         )
 
-        # A7 (new contract b): default file-mode capture writes a real
-        # .ndjson file and returns a receipt with rows >= 1, no samples.
-        churn = asyncio.create_task(
-            _churn(CHURN_TOPIC, SUBSCRIBE_DURATION_SECONDS + 0.5)
-        )
-        receipt = await nt_subscribe(
-            SUBSCRIBE_PREFIX,
-            duration=SUBSCRIBE_DURATION_SECONDS,
-            output_dir=tmpdir,
-        )
-        await churn
+        started = await nt_start_recording(topics=[CHURN_TOPIC], output_dir=tmpdir)
+        recording_id = started["recording_id"]
+        try:
+            await _churn(CHURN_TOPIC, 2.0)
+        finally:
+            receipt = await nt_stop_recording(recording_id)
         path = receipt.get("path")
         check(
-            "default subscribe capture writes file receipt (rows >= 1, no samples)",
+            "recording returns a file receipt without sample values",
             receipt.get("connected") is True
-            and receipt.get("output") == "file"
+            and receipt.get("stopped") is True
             and isinstance(receipt.get("rows"), int)
             and receipt["rows"] >= 1
             and isinstance(path, str)
@@ -181,29 +162,19 @@ async def main() -> int:
             f"receipt={receipt}",
         )
 
-        # A8 (new contract c): an offline read of the produced recording
-        # exposes truncated (bool) and total_rows (int).
-        recording_id = receipt.get("recording_id")
-        if receipt.get("connected") and isinstance(recording_id, str):
-            history = nt_get_history(
-                CHURN_TOPIC, recording_id=recording_id, output_dir=tmpdir
-            )
-            check(
-                "offline read of the capture exposes truncated/total_rows",
-                isinstance(history.get("truncated"), bool)
-                and isinstance(history.get("total_rows"), int)
-                and history.get("rows", 0) >= 1,
-                f"rows={history.get('rows')}, total_rows={history.get('total_rows')}, "
-                f"truncated={history.get('truncated')}",
-            )
-        else:
-            check(
-                "offline read of the capture exposes truncated/total_rows",
-                False,
-                "skipped: no recording receipt from the file capture",
-            )
+        source = {"recording_id": recording_id, "output_dir": tmpdir}
+        overview = nt_get_recording_info(**source)
+        check("recorded topic is discoverable", CHURN_TOPIC in overview["topics"], str(overview))
+        query = nt_query_recording(topics=[CHURN_TOPIC], output="samples", limit=1, **source)
+        check(
+            "offline replay clips updates and reports the original count",
+            query["truncated"] is True
+            and query["total_rows"] == receipt["rows"] > 1
+            and query["rows"] == len(query["topics"][CHURN_TOPIC]) == 1,
+            str(query),
+        )
     finally:
-        manager.disconnect()
+        nt_disconnect()
         if loopback is not None:
             loopback.stopServer()
             ntcore.NetworkTableInstance.destroy(loopback)
