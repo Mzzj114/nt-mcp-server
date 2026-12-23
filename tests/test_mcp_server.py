@@ -470,6 +470,38 @@ async def test_nt_recording_writes_file_receipt(mcp_synced: None, tmp_path) -> N
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("output", ["summary", "samples"])
+async def test_nt_sample_shares_budget_with_quiet_topic(mcp_synced: None, output) -> None:
+    noisy = "/Budget/a"
+    quiet = "/Budget/z"
+    nt_mcp_server.nt_write_topics({noisy: "initial", quiet: 42.0})
+
+    async def churn() -> None:
+        for i in range(20):
+            nt_mcp_server.nt_write_topics({noisy: str(i) + "x" * 12_000})
+            await asyncio.sleep(0.05)
+
+    task = asyncio.create_task(churn())
+    try:
+        result = await nt_mcp_server.nt_sample(
+            topics=[noisy, quiet], duration=1.1, output=output, max_rows=8
+        )
+    finally:
+        await task
+    assert result["total_rows"] > 8
+    assert result["truncated"] is True
+    assert len(json.dumps(result)) <= 60_000
+    samples = result["samples"]
+    if output == "summary":
+        assert result["rows"] == 8
+        assert samples[quiet]["count"] == 1
+        assert samples[noisy]["count"] == 7
+    else:
+        assert samples[quiet][0]["value"] == 42.0
+        assert 1 < result["rows"] == len(samples[noisy]) + 1 < 8
+
+
+@pytest.mark.anyio
 async def test_nt_sample_summary_mode_reports_rows(mcp_synced: None) -> None:
     """output='summary' returns per-topic stats plus rows/truncated."""
     response = await nt_mcp_server.nt_sample(
@@ -1505,7 +1537,7 @@ def test_recording_query_budgets_apply_to_both_outputs(tmp_path, output) -> None
         assert result["topics"]["/test/a"]["mean"] == 0.5
     else:
         assert len(result["topics"]["/test/a"]) == 2
-    # Large string last_values are subject to the character ceiling as well.
+    # An oversized intermediate value only consumes space in raw output.
     events[0]["value"] = "x" * 70_000
     recording.write_text(
         "\n".join(json.dumps(event) for event in events), encoding="utf-8"
@@ -1514,8 +1546,8 @@ def test_recording_query_budgets_apply_to_both_outputs(tmp_path, output) -> None
         topics=["/test/a"], output_dir=str(tmp_path), output=output
     )
     assert len(json.dumps(result)) <= 60_000
-    assert result["rows"] == 3
-    assert result["truncated"] is True
+    assert result["rows"] == (4 if output == "summary" else 3)
+    assert result["truncated"] is (output == "samples")
 
 
 @pytest.mark.anyio

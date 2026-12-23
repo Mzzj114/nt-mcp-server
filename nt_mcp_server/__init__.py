@@ -21,7 +21,7 @@ from pydantic import Field
 
 from .nt_manager import NTConnectError, NTManager
 from .nt_debug import DebugClient
-from .nt_types import TopicSelector, enforce_max_chars, summarize
+from .nt_types import TopicSelector, enforce_max_chars, round_robin_rows, summarize
 from . import nt_recorder
 
 mcp = FastMCP("NetworkTables")
@@ -448,38 +448,54 @@ def _clip_topic_rows(
     list empties) and the number of rows kept.
     """
     kept = 0
-    clipped: dict[str, list[Any]] = {}
-    for topic, rows in topics.items():
+    clipped: dict[str, list[Any]] = {topic: [] for topic in topics}
+    for topic, row in round_robin_rows(sorted(topics.items())):
         if kept >= max_rows:
-            clipped[topic] = rows[:0]
-            continue
-        room = max_rows - kept
-        if len(rows) > room:
-            clipped[topic] = rows[:room]
-            kept += room
-        else:
-            clipped[topic] = rows
-            kept += len(rows)
+            break
+        clipped[topic].append(row)
+        kept += 1
     return clipped, kept
 
 
 def _bounded_events(response: dict, key: str, output: str, max_rows: int) -> dict:
-    """Apply row and character budgets before reducing selected rows to summaries."""
-    rows = sum(len(items) for items in response[key].values())
+    """Share source rows fairly and charge characters only for returned data."""
+    source = response[key]
+    rows = sum(len(items) for items in source.values())
     if rows > max_rows:
         response[key], rows = _clip_topic_rows(response[key], max_rows)
     response["rows"] = rows
     response["truncated"] = rows < response["total_rows"]
-    response = enforce_max_chars(response, key, _MAX_RESPONSE_CHARS)
-    if output == "summary":
-        response[key] = {
-            topic: summarize(items) for topic, items in response[key].items()
-        }
-        # A last_value can itself be large; summaries also need the ceiling.
-        while response[key] and len(json.dumps(response)) > _MAX_RESPONSE_CHARS:
-            topic = next(reversed(response[key]))
-            response["rows"] -= response[key].pop(topic)["count"]
-            response["truncated"] = True
+    if output != "summary":
+        return enforce_max_chars(response, key, _MAX_RESPONSE_CHARS)
+
+    summaries = {
+        topic: summarize(items)
+        for topic, items in response[key].items()
+        if items or not source[topic]
+    }
+    response[key] = summaries
+    dropped = len(source) - len(summaries)
+    # A singleton object's braces cost the same as the separator between
+    # entries. Measure each summary once, even for many huge last_values.
+    sizes = {
+        topic: len(json.dumps({topic: stats}))
+        for topic, stats in summaries.items()
+    }
+    content_size = sum(sizes.values())
+    overhead = len(json.dumps({**response, key: {}})) - 2
+    if not dropped and overhead + content_size <= _MAX_RESPONSE_CHARS:
+        return response
+
+    response.update(truncated=True, topics_truncated=True, topics_dropped=len(source))
+    # Reserve space for the largest possible dropped count and row count.
+    overhead = len(json.dumps({**response, key: {}})) - 2
+    for topic in sorted(sizes, key=sizes.__getitem__, reverse=True):
+        if overhead + content_size <= _MAX_RESPONSE_CHARS:
+            break
+        content_size -= sizes[topic]
+        response["rows"] -= summaries.pop(topic)["count"]
+        dropped += 1
+    response["topics_dropped"] = dropped
     return response
 
 

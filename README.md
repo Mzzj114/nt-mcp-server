@@ -200,6 +200,11 @@ nt_query_recording(
 )
 ```
 
+Topic budgets are shared round-robin, preserving order within each topic.
+Summaries use the retained rows before applying the character ceiling. If
+whole summaries must be omitted, `topics_truncated: true` and `topics_dropped`
+report the reduction. `rows` counts only events represented in the response.
+
 Inline sampling and offline queries are bounded by per-topic `limit`, total `max_rows` (default 5000, maximum 5000) and a 60,000-character ceiling. Summary statistics describe retained rows and include `std`, `span_seconds`, `effective_hz` and `max_gap_seconds`; `rows` / `total_rows` / `truncated` report reduction explicitly. For offline `samples`/`summary`, `total_rows` counts matching events before limits and decimation; `windows` counts pre-clip windows and `table` counts pre-clip grid rows. `table` mode reads every source sample in the window (per-topic `limit` does not cap its source data) and trims `columns` with `columns_truncated` if long topic names would exceed the character ceiling. Live `total_rows` counts events after sampling/change filters and before output clipping.
 
 `time_basis="event"` (default) filters on NT last-change timestamps, which are not wall-clock time. `time_basis="capture"` filters on the recorder's `capture_time` and accepts ISO-8601 or `+12.5s` bounds relative to capture start; legacy recordings without capture metadata are refused. Every query echoes the resolved `window`, including the data bounds and capture timestamps. `output="windows"` splits a topic's activity when the quiet gap exceeds `window_gap_seconds`; `output="table"` resamples on `table_interval_seconds` and only reuses a topic value within `table_max_gap_seconds`.

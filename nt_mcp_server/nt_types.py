@@ -265,6 +265,23 @@ def type_warning(value: Any, type_str: str) -> str | None:
     return None
 
 
+def round_robin_rows(
+    groups: Iterable[tuple[str, list[Any]]],
+) -> Iterable[tuple[str, Any]]:
+    """Visit one row per active topic per pass, in each topic's source order."""
+    active = [(topic, iter(rows)) for topic, rows in groups]
+    while active:
+        pending = []
+        for topic, rows in active:
+            try:
+                row = next(rows)
+            except StopIteration:
+                continue
+            yield topic, row
+            pending.append((topic, rows))
+        active = pending
+
+
 def enforce_max_chars(
     response: dict[str, Any],
     container_key: str,
@@ -279,14 +296,12 @@ def enforce_max_chars(
     values (summaries) are never touched, and a container with none is
     returned unchanged.
 
-    Deterministic and linear: topic groups are visited in sorted name order
-    and rows in list order, each row is serialized exactly once to learn its
+    Visit one row per topic in sorted name order each round, preserving
+    list order. Each row is serialized exactly once to learn its
     size (a row's ``value`` may be a large nested list/dict, so the cost is
     never assumed constant), and a row is kept iff its serialized size plus
-    a 2-char separator allowance fits the remaining budget. A skipped row
-    does not stop the scan — a smaller later row can still fit. The 2-char
-    allowance over-charges the first row of each list, so the result is
-    guaranteed to serialize <= ``max_chars``. If the topic keys alone
+    separator fits the remaining budget. A skipped row does not stop
+    the scan — a smaller later row can still fit. If the topic keys alone
     overflow the ceiling, whole topics are dropped from the end of the
     sorted order (alphabetically-last first) until the empty envelope fits.
 
@@ -323,33 +338,33 @@ def enforce_max_chars(
         }
     remaining = max_chars - len(json.dumps(emptied))
 
-    kept_rows: dict[str, list[Any]] = {}
+    kept_rows: dict[str, list[Any]] = {topic: [] for topic, _ in groups}
     kept_count = 0
-    total_count = 0
-    for topic, rows in groups:
-        survivors: list[Any] = []
-        for row in rows:
-            total_count += 1
-            cost = len(json.dumps(row)) + 2
-            if cost <= remaining:
-                remaining -= cost
-                survivors.append(row)
-        kept_rows[topic] = survivors
-        kept_count += len(survivors)
+    total_count = sum(len(rows) for _, rows in groups)
 
     dropped_topics = 0
     if remaining < 0 and not flat:
         # Topic keys alone overflow the ceiling: drop whole topics from the
         # end of the sorted order. Dropping shrinks the overhead, so the
-        # freed cost INCREASES the remaining budget. The charged cost
-        # (entry + separator) is >= the actual saving, keeping the
-        # guarantee intact.
+        # freed cost includes the separator except for the very last key.
         for topic, _ in reversed(groups):
             if remaining >= 0:
                 break
-            remaining += len(json.dumps({topic: []})) + 2
+            remaining += len(json.dumps({topic: []}))
             del kept_rows[topic]
             dropped_topics += 1
+            if dropped_topics == len(container):
+                remaining -= 2
+
+    retained = groups[: len(groups) - dropped_topics]
+    for topic, row in round_robin_rows(retained):
+        survivors = kept_rows[topic]
+        # Preserve the flat table's existing first-row separator allowance.
+        cost = len(json.dumps(row)) + (2 if flat or survivors else 0)
+        if cost <= remaining:
+            remaining -= cost
+            survivors.append(row)
+            kept_count += 1
 
     result = dict(response)
     if flat:
