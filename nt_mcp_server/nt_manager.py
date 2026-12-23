@@ -18,7 +18,7 @@ from typing import Any
 import ntcore
 
 from .nt_structs import decode
-from .nt_types import TopicSelector, array_kind, summarize, to_jsonable, type_warning
+from .nt_types import TopicSelector, array_kind, to_jsonable, type_warning
 
 try:  # assert_never: typing on 3.11+, typing_extensions on 3.10
     from typing import assert_never
@@ -72,15 +72,14 @@ def _package_version() -> str:
 
 
 class StreamDecimator:
-    """Stateful per-topic sample filter shared by live and file capture.
+    """Stateful per-topic sample filter shared by recording and replay.
 
     ``keep(topic, value, time_seconds)`` returns ``False`` when the sample
     must be dropped: ``sample_interval`` keeps at most one sample per topic
     per interval (using the event timestamp); ``change_only`` skips samples
     whose numeric value changed by ``<= change_only`` (bools always compare
     by equality, as do non-numeric values). A dropped sample never updates
-    the per-topic state, matching the original inline ``subscribe()``
-    logic byte-for-byte for a fixed sample sequence.
+    the per-topic state.
     """
 
     def __init__(
@@ -617,30 +616,6 @@ class NTManager:
             warnings[topic] = res["warning"]
         return {"results": results, "warnings": warnings}
 
-    async def subscribe_stream(
-        self,
-        prefixes: list[str] | None = None,
-        topics: list[str] | None = None,
-        regex: str | None = None,
-        wildcard: str | None = None,
-    ) -> AsyncIterator[tuple[str, Any, float]]:
-        """Yield matching ``(topic, value, time_seconds)`` updates.
-
-        Runs indefinitely until the consumer stops iterating. Each stream
-        owns its own ``MultiSubscriber`` and ``NetworkTableListenerPoller``
-        (fresh per call; never reused from ``self``); both are closed in a
-        ``finally`` block when the generator is closed. ``kImmediate`` emits
-        the current value once per topic, then ``kValueAll`` on every change.
-        Prefix and exact-topic lists are ORed internally; different selector
-        kinds are ANDed. At least one selector kind is required.
-        """
-        events = self.subscribe_events(prefixes, topics, regex, wildcard)
-        try:
-            async for topic, value, timestamp, _ in events:
-                yield topic, value, timestamp
-        finally:
-            await events.aclose()
-
     async def subscribe_events(
         self, prefixes=None, topics=None, regex=None, wildcard=None
     ) -> AsyncIterator[tuple[str, Any, float, bool]]:
@@ -685,56 +660,3 @@ class NTManager:
         finally:
             subscriber.close()
             poller.close()
-
-    async def subscribe(
-        self,
-        prefixes: list[str] | None = None,
-        duration: float = 10.0,
-        sample_interval: float | None = None,
-        change_only: float | None = None,
-        format: str = "samples",
-        limit: int | None = None,
-        topics: list[str] | None = None,
-        regex: str | None = None,
-        wildcard: str | None = None,
-    ) -> dict[str, Any]:
-        """Sample selected value updates for ``duration`` seconds.
-
-        Returns ``{topic: samples | summary}``. Each sample is
-        ``{"time": float_s, "value": jsonable}``. ``sample_interval``
-        decimates to at most one sample per topic per interval (using the
-        event timestamp). ``change_only`` skips samples whose numeric value
-        changed by ``<= change_only``; non-numeric values are skipped only
-        when unchanged. ``format="summary"`` replaces each topic's sample
-        list with ``{"count", "last_value", "last_time", "min", "max",
-        "mean"}``. ``limit`` caps each topic's collected sample list to its
-        first ``limit`` samples.
-
-        ``asyncio.timeout`` enforces the deadline when no events flow; the
-        monotonic check provides an early exit when events flow past the
-        deadline.
-        """
-        results: dict[str, list[dict]] = {}
-        end = time.monotonic() + duration
-        decimator = StreamDecimator(
-            sample_interval=sample_interval, change_only=change_only
-        )
-        try:
-            async with asyncio.timeout(duration):
-                async for topic, value, time_seconds in self.subscribe_stream(
-                    prefixes, topics, regex, wildcard
-                ):
-                    if not decimator.keep(topic, value, time_seconds):
-                        continue
-                    results.setdefault(topic, []).append(
-                        {"time": time_seconds, "value": value}
-                    )
-                    if time.monotonic() >= end:
-                        break
-        except TimeoutError:
-            pass
-        if limit is not None:
-            results = {topic: samples[:limit] for topic, samples in results.items()}
-        if format == "summary":
-            return {topic: summarize(samples) for topic, samples in results.items()}
-        return results

@@ -34,7 +34,7 @@ If neither mode is a perfect fit, use whichever tools best answer the user's que
 
 - `nt_start_recording` / `nt_stop_recording` — start immediately, perform the test, then stop to close the file and receive a compact receipt (`recording_id`, `path`, timing, `rows`, `topic_count`, ...) with no sample values. Discover topics with `nt_get_recording_info` and query values with `nt_query_recording` after stopping. Also covered in `references/recording.md`.
 
-For a brief inline observation, `nt_sample` returns summary statistics by default, or bounded raw rows with `output="samples"`. Use `nt_wait_for_value` for a single topic condition with an optional `match_value` or `wait_for_change=True`. The server exposes 21 tools; single and batch access both use `nt_read_topics` / `nt_write_topics`.
+Use `nt_read_topics` for current values and recordings to observe changes over time. Use `nt_wait_for_value` for a single topic condition with an optional `match_value` or `wait_for_change=True`. The server exposes 17 tools (14 live and 3 offline); single and batch access both use `nt_read_topics` / `nt_write_topics`.
 
 Before drawing conclusions from any recording, read `references/analysis-gotchas.md` — the disabled-window, sampling-aliasing, and truncation traps are documented there and have caused real misdiagnoses.
 

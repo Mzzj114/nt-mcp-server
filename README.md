@@ -61,24 +61,20 @@ Verify the connection with `opencode mcp list`.
 
 ## Tools
 
-The server exposes 21 tools (18 live + 3 offline). Every live response includes a `connected` flag. Reads and writes have separate tools; four `nt_debug_*` tools talk to a robot-side agent instead of to topics (see [Live debug channel](#live-debug-channel)).
+The server exposes 17 tools (14 live + 3 offline). Every live response includes a `connected` flag. Reads and writes have separate tools; four `nt_debug_*` tools talk to a robot-side agent instead of to topics (see [Live debug channel](#live-debug-channel)).
 
 ### Live tools
 
 | Tool                    | Description                                                                                                                                                                                                                                                               |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `nt_connect`            | Connect to `127.0.0.1:5810`, `team_number` or `server_ip`/`server_port`. Disconnect before switching live targets. A timeout returns diagnostics and stops the failed attempt, so you can retry another target immediately. |
-| `nt_disconnect`         | Stop the client, tear down persistent subscriptions and request active recordings to close.                                                                                                                                                                               |
+| `nt_disconnect`         | Stop the client and request active recordings to close.                                                                                                                                                                               |
 | `nt_connection_info`    | Return connection state, remote peers, resolved target and package version.                                                                                                                                                                                               |
 | `nt_read_topics`        | Read one or more exact `topics`. Returns `{connected, values: {topic: value}}`; unknown topics have null values.                                                                                                                                                          |
 | `nt_wait_for_value`     | Wait for one exact `topic` for `timeout_seconds` (default 10, range `(0, 60]`). Set `match_value` for equality and/or `wait_for_change=True` to require a newer update. |
 | `nt_get_topic_info`     | Return one topic's name, NT type and properties, or null if unknown. Like `nt_list_topics`, discovery needs a first published value; an uninitialized publisher can look absent. |
 | `nt_write_topics`       | Publish an `updates` map, including a single-entry map. Returns per-topic `results` and `warnings`. `strict_type_check=True` refuses known type mismatches. Writes are not atomic.                                                                                        |
 | `nt_list_topics`        | Discover live topic names with optional `prefix`, `regex` and `wildcard` filters.                                                                                                                                                                                         |
-| `nt_sample`             | Observe selected updates for `duration` seconds (up to 60). Defaults to `output="summary"`; `output="samples"` returns timestamp/value rows. Returns `samples` keyed by topic, `rows`, `total_rows` and `truncated`.                                                      |
-| `nt_start_subscription` | Start a persistent in-memory subscription and return its `subscription_id`. `buffer_size` bounds retained events; oldest events are discarded when full.                                                                                                                  |
-| `nt_poll_subscription`  | Read buffered events; `clear=True` clears them after polling.                                                                                                                                                                                                             |
-| `nt_stop_subscription`  | Stop the subscription and free its resources.                                                                                                                                                                                                                             |
 | `nt_start_recording`    | Start an NDJSON recording and immediately return its `recording_id` and path for a human-controlled test window.                                                                                                                                                          |
 | `nt_stop_recording`     | Close a recording and return a compact receipt with timing, row count, topic names and truncation flags, without sample values.                                                                                                                                           |
 | `nt_debug_status`       | Probe the robot-side debug agent: version, robot class/module, driver-station mode, loop count, last loop time, token requirement. Token-exempt; call it first.                                                                                      |
@@ -86,9 +82,9 @@ The server exposes 21 tools (18 live + 3 offline). Every live response includes 
 | `nt_debug_inspect`      | Describe a live object in that namespace: `repr`, qualified type, and for callables signature and doc; `members=True` also lists public attribute names.                                                                                                                 |
 | `nt_debug_logs`         | Read the agent's ring of captured output and swallowed exceptions. `since` is a sequence cursor; `clear=True` empties the whole ring, including records that `limit` did not return.                                                                                     |
 
-Live sampling, subscriptions, recordings and recording queries share `prefixes`, exact `topics`, `regex` and `wildcard` selectors. Entries within a list are ORed; different selector kinds are ANDed. At least one selector is required for inline sampling, subscriptions and queries; `nt_start_recording` with no selectors captures every topic. A bare `prefixes=["/"]` is allowed for recordings, but refused for inline sampling and recording queries unless another selector narrows it.
+Recordings and queries share `prefixes`, exact `topics`, `regex` and `wildcard` selectors. Entries within a list are ORed; different selector kinds are ANDed. With no selectors or a bare `prefixes=["/"]`, recording captures every topic. Queries require at least one selector and accept `"/"` only alongside a narrowing selector.
 
-`nt_sample` blocks for its fixed window and returns inline results. For an interactive test, call `nt_start_recording`, perform the test, then call `nt_stop_recording`. Use the returned ID for offline analysis after the file closes.
+For current values, use `nt_read_topics`. For a single condition, use `nt_wait_for_value`. To observe a test, call `nt_start_recording`, perform the test, then call `nt_stop_recording`. Pass the returned ID to `nt_query_recording` after the file closes.
 
 ### Live debug channel
 
@@ -163,7 +159,7 @@ Missing/unassigned values have `valid: false` and null
 value, type and timestamps, including advertised topics with no value yet.
 Disconnected reads retain `{connected: false, error: ...}` with either flag.
 
-Reads, waits, sampling, subscriptions and recordings decode `struct:Name`
+Reads, waits and recordings decode `struct:Name`
 and `struct:Name[]` from `/.schema/struct:Name` into JSON objects and arrays,
 including nested fields. For example, a `Translation2d` can produce
 `{"x":1.5,"y":2.0}`. Opaque buffers and failed decodes produce markers such as
@@ -216,7 +212,7 @@ Summaries use the retained rows before applying the character ceiling. If
 whole summaries must be omitted, `topics_truncated: true` and `topics_dropped`
 report the reduction. `rows` counts only events represented in the response.
 
-Inline sampling and offline queries are bounded by per-topic `limit`, total `max_rows` (default 5000, maximum 5000) and a 60,000-character ceiling. Summary statistics describe retained rows and include `std`, `span_seconds`, `effective_hz` and `max_gap_seconds`; `rows` / `total_rows` / `truncated` report reduction explicitly. For offline `samples`/`summary`, `total_rows` counts matching events before limits and decimation; `windows` counts pre-clip windows. Live `total_rows` counts events after sampling/change filters and before output clipping.
+Recording queries are bounded by per-topic `limit`, total `max_rows` (default 5000, maximum 5000) and a 60,000-character ceiling. Summary statistics describe retained rows and include `std`, `span_seconds`, `effective_hz` and `max_gap_seconds`; `rows` / `total_rows` / `truncated` report reduction explicitly. For offline `samples`/`summary`, `total_rows` counts matching events before limits and decimation; `windows` counts pre-clip windows.
 
 `nt_query_recording` and `nt_get_recording_info` default to `time_basis="capture"` when the sidecar declares per-event `capture_time`. This clock accepts ISO-8601 or `+12.5s` bounds relative to capture start. To use NT last-change timestamps, specify `time_basis="event"` (the legacy default). Every query echoes the resolved `window`, including the data bounds and capture timestamps. `output="windows"` splits a topic's activity when the quiet gap exceeds `window_gap_seconds`.
 
@@ -277,23 +273,21 @@ For a real robot, connect the development machine to the robot network and call 
 
 ### 0.3.0 — consolidated tool surface
 
-The exposed MCP surface changes from 20 to 16 tools. Restart the MCP server/client to refresh tool discovery. These are breaking name and argument changes:
+Restart the MCP server/client to refresh tool discovery. These are breaking name and argument changes:
 
 | Previous call                                          | Replacement                                                                           |
 | ------------------------------------------------------ | ------------------------------------------------------------------------------------- |
 | `nt_get(topic)` / `nt_get_multiple(topics)`            | `nt_read_topics(topics=[...])`; values are always keyed by topic                      |
 | `nt_set(topic, value)` / `nt_set_multiple(updates)`    | `nt_write_topics(updates={topic: value})`; results/warnings are always keyed by topic |
 | `nt_get_info(topic)`                                   | `nt_get_topic_info(topic)`                                                            |
-| `nt_subscribe(output="summary")` or `output="samples"` | `nt_sample(output=...)`; defaults to summary and has no file mode                     |
 | `nt_subscribe(output="file")`                          | `nt_start_recording(...)`, then `nt_stop_recording(recording_id)`                     |
 | `nt_subscribe_offline(format=...)`                     | `nt_query_recording(output=...)`                                                      |
 | `nt_list_topics_offline(...)`                          | `nt_get_recording_info(...)`; read `topics` and discovery counts                      |
 
-Schemas describe every parameter and enforce output enums, absolute topic names, non-empty batches, positive sampling intervals, row budgets, port ranges and filename-only recording IDs. Offline reader functions in `nt_recorder` retain their Python API.
+Schemas describe every parameter and enforce output enums, absolute topic names, non-empty batches, positive sampling intervals, row budgets, port ranges and filename-only recording IDs.
 
 ### 0.2.0 — breaking changes
 
-- **`nt_subscribe` output rework:** the `format` parameter was removed and replaced by `output`, which defaults to `"file"`. Callers that passed `format=` must switch to `output=`. In `"file"` mode the response is a compact receipt (recording path, row count, topic list) with no sample values; inline modes (`"summary"`, `"samples"`) are bounded by `limit`, `max_rows`, and a 60,000-character ceiling.
 - **`nt_connect` target guards:** an ambiguous target (both `team_number` and a non-default `server_ip`) is rejected before any state change, and re-targeting a running client is refused — call `nt_disconnect` first.
 - **`nt_connection_info` gained `target` and `version`:** `target` is the resolved connect target (`null` before the first connect); `version` is the installed package version.
 

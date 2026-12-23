@@ -217,7 +217,7 @@ async def test_struct_read_and_stream(manager, nt_server):
                 break
             await asyncio.sleep(0.02)
         assert await manager.get(topic) == expected
-        stream = manager.subscribe_stream(topics=[topic])
+        stream = manager.subscribe_events(topics=[topic])
         try:
             assert (await asyncio.wait_for(anext(stream), 2))[1] == expected
         finally:
@@ -452,87 +452,6 @@ async def test_set_strict_type_check_refuses_mismatch(manager: NTManager) -> Non
     assert res["warning"] is not None
 
 
-@pytest.mark.anyio
-async def test_subscribe_samples_every_fixture_topic(manager: NTManager) -> None:
-    """Async subscribe on the fixture prefix for 1.0s samples every topic."""
-    samples = await manager.subscribe(["/SmartDashboard/"], duration=1.0)
-    for name in FIXTURE_NAMES:
-        assert name in samples, f"no samples for {name}"
-        assert len(samples[name]) >= 1
-    for name, events in samples.items():
-        for event in events:
-            assert sorted(event) == ["time", "value"]
-            assert isinstance(event["time"], float)
-        if name in FIXTURE_VALUES:
-            assert any(event["value"] == FIXTURE_VALUES[name] for event in events)
-
-
-@pytest.mark.anyio
-async def test_subscribe_summary_format(manager: NTManager) -> None:
-    """format='summary' reduces per-topic samples to min/max/mean/last."""
-    summary = await manager.subscribe(["/SmartDashboard/"], duration=1.0, format="summary")
-    assert "/SmartDashboard/test_num" in summary
-    num_summary = summary["/SmartDashboard/test_num"]
-    assert num_summary["count"] >= 1
-    assert num_summary["last_value"] == 42.0
-    assert "min" in num_summary
-    assert "max" in num_summary
-    assert "mean" in num_summary
-
-
-@pytest.mark.anyio
-async def test_subscribe_stream_yields_fixture_events(manager: NTManager) -> None:
-    """subscribe_stream yields (topic, value, time) tuples for every fixture topic.
-
-    Consumes the generator for 1.0s via ``asyncio.timeout`` (the generator
-    only yields on value updates, so a bare ``time.monotonic`` check inside
-    the ``async for`` would never fire between events). Each yielded tuple
-    must have a str topic, a float time, and a bare value (not wrapped in
-    metadata like ``{"value": ...}``).
-    """
-    seen: dict[str, list[tuple[Any, float]]] = {}
-    try:
-        async with asyncio.timeout(1.0):
-            async for topic, value, time_seconds in manager.subscribe_stream(
-                ["/SmartDashboard/"]
-            ):
-                assert isinstance(topic, str)
-                assert isinstance(time_seconds, float)
-                # bare value, not wrapped in metadata like {"value": ...} or {"time": ...}
-                assert not (
-                    isinstance(value, dict) and ("value" in value or "time" in value)
-                )
-                seen.setdefault(topic, []).append((value, time_seconds))
-    except TimeoutError:
-        pass
-    for name in FIXTURE_NAMES:
-        assert name in seen, f"no event for {name}"
-        assert len(seen[name]) >= 1
-    for name, events in seen.items():
-        if name in FIXTURE_VALUES:
-            assert any(value == FIXTURE_VALUES[name] for value, _ in events)
-
-
-@pytest.mark.anyio
-async def test_subscribe_stream_all_topics(manager: NTManager) -> None:
-    """subscribe_stream(["/"]) — the root prefix — yields every fixture topic.
-
-    Validates that the default recording prefix captures all topics that
-    list_topics() reports. Consumes the generator for 1.0s via
-    ``asyncio.timeout`` (the generator only yields on value updates, so
-    a bare ``time.monotonic`` check inside the ``async for`` would never
-    fire between events).
-    """
-    topics_seen: set[str] = set()
-    try:
-        async with asyncio.timeout(1.0):
-            async for topic, _, _ in manager.subscribe_stream(["/"]):
-                topics_seen.add(topic)
-    except TimeoutError:
-        pass
-    assert set(topics_seen) >= set(FIXTURE_NAMES)
-
-
 def test_stream_decimator_change_only_drops_small_numeric_changes() -> None:
     """Given change_only=0.5, near-identical numerics drop; bools and
     non-numerics never drop via the numeric-diff path (bools are excluded
@@ -563,16 +482,6 @@ def test_stream_decimator_sample_interval_one_per_topic_per_interval() -> None:
     assert dec.keep("/t", 2.0, 0.05) is False
     assert dec.keep("/t", 3.0, 0.2) is True
     assert dec.keep("/other", 9.0, 0.01) is True
-
-
-@pytest.mark.anyio
-async def test_subscribe_limit_caps_samples_per_topic(manager: NTManager) -> None:
-    """subscribe(..., limit=1) returns at most one sample per topic."""
-    samples = await manager.subscribe(["/SmartDashboard/"], duration=1.0, limit=1)
-    for name in FIXTURE_NAMES:
-        assert name in samples, f"no samples for {name}"
-    for events in samples.values():
-        assert len(events) <= 1
 
 
 @pytest.mark.anyio
@@ -646,7 +555,11 @@ async def test_wait_for_value_detects_a_new_value(nt_server) -> None:
     try:
         entry = nt_server.getEntry("/Debug/Probe")
         entry.setString("first")
-        assert (await manager.get_value_with_time("/Debug/Probe"))[0] == "first"
+
+        async def initial_value_synced() -> bool:
+            return (await manager.get_value_with_time("/Debug/Probe"))[0] == "first"
+
+        assert await wait_until(initial_value_synced)
 
         async def write_second() -> None:
             await asyncio.sleep(0.15)
