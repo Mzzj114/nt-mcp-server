@@ -158,10 +158,20 @@ type, preserving `int` versus `double`, `float`, and array types such as
 `int[]` and `double[]`; it is not inferred from the JSON value. Custom topic
 type labels (such as `json` or struct schemas) and properties are available
 through `nt_get_topic_info`. `valid` describes the NT value before JSON
-normalization: raw values still normalize to `null` but can be valid with
-`type: "raw"`. Missing/unassigned values have `valid: false` and null
+normalization: decoded structs retain `type: "raw"`.
+Missing/unassigned values have `valid: false` and null
 value, type and timestamps, including advertised topics with no value yet.
 Disconnected reads retain `{connected: false, error: ...}` with either flag.
+
+Reads, waits, sampling, subscriptions and recordings decode `struct:Name`
+and `struct:Name[]` from `/.schema/struct:Name` into JSON objects and arrays,
+including nested fields. For example, a `Translation2d` can produce
+`{"x":1.5,"y":2.0}`. Opaque buffers and failed decodes produce markers such as
+`{"type_str":"struct:Pose2d","byte_length":24,"reason":"missing_schema"}`.
+Other reasons are `unsupported_type`, `invalid_schema` and `invalid_payload`.
+Later values can decode once the schema arrives. Recordings store the JSON
+value or marker only; old `null` samples remain unchanged. Struct writes
+are unsupported.
 
 Both timestamps are integer **microseconds** for the pinned pyntcore version.
 `local_time_us` is the value creation/update timestamp in this client's NT
@@ -208,9 +218,13 @@ report the reduction. `rows` counts only events represented in the response.
 
 Inline sampling and offline queries are bounded by per-topic `limit`, total `max_rows` (default 5000, maximum 5000) and a 60,000-character ceiling. Summary statistics describe retained rows and include `std`, `span_seconds`, `effective_hz` and `max_gap_seconds`; `rows` / `total_rows` / `truncated` report reduction explicitly. For offline `samples`/`summary`, `total_rows` counts matching events before limits and decimation; `windows` counts pre-clip windows and `table` counts pre-clip grid rows. `table` mode reads every source sample in the window (per-topic `limit` does not cap its source data) and trims `columns` with `columns_truncated` if long topic names would exceed the character ceiling. Live `total_rows` counts events after sampling/change filters and before output clipping.
 
-`time_basis="event"` (default) filters on NT last-change timestamps, which are not wall-clock time. `time_basis="capture"` filters on the recorder's `capture_time` and accepts ISO-8601 or `+12.5s` bounds relative to capture start; legacy recordings without capture metadata are refused. Every query echoes the resolved `window`, including the data bounds and capture timestamps. `output="windows"` splits a topic's activity when the quiet gap exceeds `window_gap_seconds`; `output="table"` resamples on `table_interval_seconds` and only reuses a topic value within `table_max_gap_seconds`.
+`nt_query_recording` and `nt_get_recording_info` default to `time_basis="capture"` when the sidecar declares per-event `capture_time`. This clock accepts ISO-8601 or `+12.5s` bounds relative to capture start. To use NT last-change timestamps, specify `time_basis="event"` (the legacy default). Every query echoes the resolved `window`, including the data bounds and capture timestamps. `output="windows"` splits a topic's activity when the quiet gap exceeds `window_gap_seconds`; `output="table"` resamples on `table_interval_seconds` and only reuses a topic value within `table_max_gap_seconds`.
 
-Each new recording has a sibling `.meta.json` sidecar. `capture_duration_seconds` measures capture time; `event_span_seconds` measures the range of NT last-change timestamps, including older immediate values. New NDJSON events also carry a wall-clock `capture_time`. Legacy files without sidecars report `duration_source="event_span"` and support only `time_basis="event"`. Optional recording `label` and idle-stop fields are persisted in the sidecar.
+Each new recording has a sibling `.meta.json` sidecar. `capture_duration_seconds` measures capture time; `event_span_seconds` measures the range of NT last-change timestamps, including older immediate values. New NDJSON events also carry a wall-clock `capture_time`. Legacy files without sidecars report `duration_source="event_span"` and support only `time_basis="event"`.
+
+Initial snapshots carry `immediate: true` in NDJSON and sample queries. This covers NT immediate events and a topic's first update if its local NT timestamp predates the subscription. Capture-time `include_activity=True` skips these snapshots; a retained-only topic remains discoverable with `count: 0`. Event-time activity includes them. Older untagged files retain all samples in activity.
+
+`nt_start_recording` defaults to `max_bytes=104857600` (100 MiB of UTF-8 NDJSON, excluding the sidecar) and no row cap. Optionally set `max_rows` from 1 to 1,000,000. Capture stops at a limit or before a line would exceed it. An oversized first event leaves an empty file. The server logs the stop and sends a one-time `recording_warning` on the next MCP tool response (extra text for list results). Check `truncated`, `stop_reason` (`max_bytes` or `max_rows`) and `bytes_written` on the receipt. The sidecar also stores both limits and the optional `label`.
 
 The `nt-recorder` CLI remains available independently of MCP, including `--team N` for robot address lookup. Recordings are local to the server host; no robot-side changes are needed.
 
@@ -255,8 +269,8 @@ For a real robot, connect the development machine to the robot network and call 
 
 ### Unreleased — recording ergonomics
 
-- `nt_start_recording` without selectors records every topic, accepts a `label`, and can auto-stop after `idle_stop_seconds` without a recorded event.
-- `nt_stop_recording`, `nt_list_recordings` and `nt_get_recording_info` surface the label, idle-stop state and `last_activity_age_seconds`.
+- `nt_start_recording` without selectors records every topic. The file size cap replaces the 5,000-row default. Remove `idle_stop_seconds` from calls and use `nt_stop_recording` to end a test.
+- Reads and recordings decode WPILib structs. Recording queries and activity use capture time when available.
 - `nt_get_recording_info(include_activity=True)` reports per-topic `first_time`, `last_time`, `span_seconds`, `mean_interval_seconds`, `effective_hz`, `max_gap_seconds` and `last_change_age_seconds`.
 - `nt_query_recording` adds `output="windows"` and `output="table"`, `time_basis="event"|"capture"`, ISO-8601/`+seconds` bounds, and echoes the resolved `window`.
 - New recordings write per-event `capture_time`; summaries add `std`, `span_seconds`, `effective_hz` and `max_gap_seconds`.

@@ -11,6 +11,7 @@ here on purpose — pytest fixtures do not share across modules without a
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import sys
@@ -447,6 +448,27 @@ def test_reader_windows_return_meta_reports_pre_limit_total(tmp_path) -> None:
     assert result["truncated"] is True
     assert all(len(windows) == 1 for windows in result["topics"].values())
     assert result["window"]["basis"] == "event"
+
+
+def test_standalone_recorder_can_run_without_byte_cap(tmp_path):
+    recorder = nt_recorder.Recorder(NTManager(), str(tmp_path), ["/"], max_bytes=None)
+    output = io.BytesIO()
+    assert recorder._write_filtered(output, "/x", "reading", 1.0, False)
+    assert recorder.stop_reason is None
+    assert recorder.bytes_written == len(output.getvalue())
+
+
+def test_byte_limit_keeps_exact_complete_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 42.5)
+    event = {"time": 1.0, "topic": "/x", "value": "µ", "capture_time": 42.5, "immediate": True}
+    expected = (json.dumps(event, ensure_ascii=False) + "\n").encode()
+    for limit in (len(expected), len(expected) - 1):
+        recorder = nt_recorder.Recorder(NTManager(), str(tmp_path), ["/"], max_bytes=limit)
+        output = io.BytesIO()
+        assert not recorder._write_filtered(output, "/x", "µ", 1.0, True)
+        assert output.getvalue() == (expected if limit == len(expected) else b"")
+        assert recorder.bytes_written == len(output.getvalue())
+        assert recorder.stop_reason == "max_bytes"
 
 
 def test_snapshot_activity_and_replay(tmp_path):

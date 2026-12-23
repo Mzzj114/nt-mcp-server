@@ -14,9 +14,12 @@ import logging
 import os
 import time
 import uuid
+from collections import deque
 from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
+from fastmcp.server.middleware import Middleware
+from fastmcp.tools.tool import ToolResult
 from pydantic import Field
 
 from .nt_manager import NTConnectError, NTManager
@@ -33,7 +36,7 @@ _CONNECT_POLL_INTERVAL_SECONDS = 0.05
 
 # Outer safety guard: no tool response may serialize past this ceiling,
 # no matter what the row budgets allowed. See nt_types.enforce_max_chars.
-_MAX_RESPONSE_CHARS = 60_000
+_MAX_RESPONSE_CHARS = 60_000 - 256  # Reserve space for one recording warning.
 
 # Bound both the number and serialized size of topic names in file receipts.
 _MAX_RECEIPT_TOPICS = 5
@@ -206,7 +209,7 @@ RowBudget = Annotated[
     ),
 ]
 CaptureBudget = Annotated[
-    int,
+    int | None,
     Field(
         ge=1,
         le=1_000_000,
@@ -269,6 +272,26 @@ _recording_tasks: dict[str, asyncio.Task[str]] = {}
 _recorders: dict[str, nt_recorder.Recorder] = {}
 _completed_receipts: dict[str, dict] = {}
 _MAX_COMPLETED_RECEIPTS = 20
+_recording_warnings: deque[str] = deque(maxlen=_MAX_COMPLETED_RECEIPTS)
+
+
+class _RecordingWarnings(Middleware):
+    """Deliver one queued auto-stop warning on the next MCP tool response."""
+
+    async def on_call_tool(self, context, call_next):
+        result = await call_next(context)
+        if not _recording_warnings:
+            return result
+        warning = _recording_warnings.popleft()
+        payload = {**(result.structured_content or {}), "recording_warning": warning}
+        if result.structured_content is None or context.message.name == "nt_list_recordings":
+            # Preserve list results and the original MCP text content.
+            result.content.extend(ToolResult(content=warning).content)
+            return result
+        return ToolResult(structured_content=payload, meta=result.meta, is_error=result.is_error)
+
+
+mcp.add_middleware(_RecordingWarnings())
 
 
 async def _consume_subscription(
@@ -344,9 +367,10 @@ def _recording_receipt(
         "topics_truncated": len(topics) > len(topic_preview),
         "truncated": recorder.truncated,
         "label": recorder.label,
-        "idle_stop_seconds": recorder.idle_stop_seconds,
-        "idle_stopped": recorder.idle_stopped,
-        "last_activity_age_seconds": recorder.last_activity_age_seconds,
+        "max_bytes": recorder.max_bytes,
+        "max_rows": recorder.max_capture_rows,
+        "bytes_written": recorder.bytes_written,
+        "stop_reason": recorder.stop_reason,
     }
 
 
@@ -373,6 +397,10 @@ def _reap_recording(recording_id: str, task: asyncio.Task[str]) -> None:
             {"recording_id": recording_id, "stopped": False, "error": str(error)},
         )
         return
+    if recorder.stop_reason:
+        warning = f"Recording {recording_id} stopped early: {recorder.stop_reason} limit."
+        logger.warning("%s", warning)
+        _recording_warnings.append(warning)
     _cache_receipt(
         recording_id,
         {"stopped": True, **_recording_receipt(recorder, task.result())},
@@ -1108,7 +1136,7 @@ async def nt_start_recording(
     prefixes: SelectedPrefixes = None,
     sample_interval: SampleInterval = None,
     change_only: ChangeThreshold = None,
-    max_rows: CaptureBudget = 5000,
+    max_rows: CaptureBudget = None,
     output_dir: RecordingDirectory = None,
     topics: SelectedTopics = None,
     regex: RegexFilter = None,
@@ -1120,15 +1148,13 @@ async def nt_start_recording(
             description="Optional human-readable label stored in the receipt, metadata sidecar and recording listings.",
         ),
     ] = None,
-    idle_stop_seconds: Annotated[
-        float | None,
+    max_bytes: Annotated[
+        int,
         Field(
-            gt=0,
-            le=3600,
-            allow_inf_nan=False,
-            description="Optional auto-stop after this many seconds with no recorded event; useful for unattended test windows.",
+            ge=1,
+            description="Maximum NDJSON file size in bytes (default 100 MiB). Only complete lines are written.",
         ),
-    ] = None,
+    ] = nt_recorder.DEFAULT_MAX_BYTES,
 ) -> dict:
     """Start an NDJSON recording and return its id immediately.
 
@@ -1140,8 +1166,8 @@ async def nt_start_recording(
     filters received events rather than generating periodic readings.
     Selector kinds are ANDed; list entries ORed. With no selectors, records
     every topic (equivalent to ``prefixes=["/"]``). ``label`` is echoed by
-    receipts and recordings; ``idle_stop_seconds`` ends capture after a
-    quiet period so a forgotten stop does not inflate the file.
+    receipts and recordings. ``max_bytes`` or optional ``max_rows`` stops
+    capture early and triggers a warning on the next tool response.
     ``nt_sample`` returns a fixed window inline; ``nt_start_subscription``
     buffers events for polling.
     """
@@ -1171,7 +1197,7 @@ async def nt_start_recording(
         regex=regex,
         wildcard=wildcard,
         label=label,
-        idle_stop_seconds=idle_stop_seconds,
+        max_bytes=max_bytes,
     )
     task = asyncio.create_task(recorder.run())
     _recorders[recording_id] = recorder
@@ -1196,7 +1222,8 @@ async def nt_start_recording(
         "path": os.path.join(dir_, recording_id),
         "started": True,
         "label": label,
-        "idle_stop_seconds": idle_stop_seconds,
+        "max_bytes": max_bytes,
+        "max_rows": max_rows,
     }
     if recorder.capture_started_at is not None:
         response["capture_started_at"] = recorder.capture_started_at
@@ -1216,10 +1243,8 @@ async def nt_start_recording(
 async def nt_stop_recording(recording_id: RecordingId) -> dict:
     """Stop a nonblocking recording and return its compact file receipt.
 
-    Timing and counts describe the full capture. ``label``, ``idle_stopped``,
-    ``idle_stop_seconds`` and ``last_activity_age_seconds`` report the
-    recording label and whether an idle timeout ended capture, plus how long
-    the file was quiet before it closed. ``topics`` previews at most five
+    Timing and counts describe the full capture. ``stop_reason`` identifies
+    the byte or row cap when truncated. ``topics`` previews at most five
     names within 500 serialized characters; ``topics_truncated`` marks
     omitted names, independently of the captured-row ``truncated`` flag.
     Use ``nt_get_recording_info`` with this ``recording_id`` and optional
@@ -1322,7 +1347,8 @@ def nt_get_recording_info(
     ``topics_truncated`` report clipping of the sorted topic list.
     ``include_activity=True`` adds a bounded ``activity`` map for the same
     returned topics; its ``effective_hz`` and ``max_gap_seconds`` reveal
-    change-driven gaps and the real telemetry rate.
+    change-driven gaps and the real telemetry rate. Capture-time activity
+    excludes initial snapshots. Explicit event time includes them.
     ``nt_query_recording`` returns values; ``nt_list_recordings`` finds files.
     """
     dir_ = output_dir or os.environ.get("NT_RECORDINGS_DIR", "./recordings")
@@ -1387,6 +1413,7 @@ def nt_query_recording(
     kinds are ANDed. ``regex`` and ``wildcard`` match full topic names.
 
     ``last_seconds`` selects the most recent N seconds in ``time_basis``.
+    Sample rows retain ``immediate: true`` for initial snapshots.
     Defaults to capture when available. ``time_basis="event"`` uses NT last-change timestamps;
     ``time_basis="capture"`` uses the recorder's wall-clock per-event
     ``capture_time`` and accepts ISO-8601 or ``+seconds`` bounds relative

@@ -13,12 +13,13 @@ Server runs on **stdio** — MCP clients (opencode) launch it via `opencode.json
 
 ## Architecture
 
-Package `nt_mcp_server/` (7 modules; the NT and recording layers stay strictly layered — each lower layer knows nothing about the one above):
+Package `nt_mcp_server/` (the NT and recording layers stay strictly layered — each lower layer knows nothing about the one above):
 
 - `__init__.py` — FastMCP `mcp` instance + all 21 tool definitions. **Imports no ntcore.** Tools delegate to the module-level `manager = NTManager()`; the debug tools also construct `DebugClient(manager)`. Sync tools (`nt_write_topics`, `nt_disconnect`, etc.) are plain functions; read tools are `async`.
 - `nt_manager.py` — `NTManager`: pure NT4 client lifecycle + reads/writes/subscribe streams. No MCP/FastMCP imports. Lazy default instance via `ntcore.NetworkTableInstance.getDefault()`.
 - `nt_recorder.py` — two unrelated pieces: the `nt-recorder` CLI (argparse `main`), and the **synchronous offline NDJSON reader API** (`list_recordings`, `get_history`, `subscribe_offline`, `get_windows`, `build_table`, `describe_window`, …; readers take `return_meta=True` to add `rows`/`total_rows`/`truncated`/`window`; `get_recording_info(include_activity=True)` adds per-topic timing) used by the offline MCP tools.
 - `nt_types.py` — value normalization (`to_jsonable`), homogeneous-list classification, summaries. Pure, no connection state.
+- `nt_structs.py` — decode packed WPILib structs and arrays using NTManager's schema lookup. Opaque bytes yield `{type_str, byte_length, reason}` markers.
 - `nt_debug.py` — `DebugClient`: the client half of the robot debug protocol — process-unique request ids, request/response correlation over `/Debug/Req`/`/Debug/Resp`, and the `Beat`/`ActiveRequest` timeout diagnosis. Imports `NTManager`; no FastMCP.
 - `debug_agent.py` — the robot-side `DebugAgent`, vendored into a robot project by `nt-debug-install`. Services one request per `periodic()`, runs code, and keeps the runtime log ring. Imports only the standard library + `ntcore`; **never imports `nt_mcp_server`**.
 - `debug_install.py` — the `nt-debug-install` CLI: copies `debug_agent.py` into a project root and reports drift with `--check`.
@@ -31,7 +32,9 @@ Bounded-output contract: `nt_sample` observes a fixed window (up to 60 seconds) 
 
 Live sampling, persistent subscriptions, nonblocking recordings, and `nt_query_recording` share topic selectors: `prefixes`, exact `topics`, `regex`, and `wildcard`. Entries within `prefixes`/`topics` are ORed; different selector kinds are ANDed. At least one selector is required for inline sampling, subscriptions and queries; `nt_start_recording` with no selectors records every topic. An unqualified bare `"/"` remains forbidden for inline and offline sample reads, but `"/"` combined with a narrowing selector is allowed. MCP schemas use described, constrained parameters and `Literal` output modes.
 
-Each new recording has a sibling `.meta.json` sidecar. `capture_duration_seconds` is measured from the recorder's wall clock; `event_span_seconds` is the span of NT last-change timestamps and may be longer because immediate values can predate capture. Receipt `duration_seconds` is the actual capture duration. Legacy recordings without a sidecar retain their event-span duration and report `duration_source="event_span"` from `nt_get_recording_info`. New NDJSON events also carry a wall-clock `capture_time`, enabling `time_basis="capture"` queries with ISO-8601 or `+seconds` bounds; every query echoes the resolved `window`. Legacy files support only `time_basis="event"`. Optional recording `label`, `idle_stop_seconds`, `idle_stopped` and `last_activity_age_seconds` are persisted in the sidecar and returned by the receipt/listing/info tools.
+Each new recording has a sibling `.meta.json` sidecar. Receipt `duration_seconds` and `capture_duration_seconds` measure actual capture; `event_span_seconds` includes older NT timestamps. Query and activity tools default to `time_basis="capture"` when the sidecar advertises `capture_time`; queries support ISO-8601 or `+seconds` bounds and echo the resolved `window`. Legacy files support only `time_basis="event"` and report `duration_source="event_span"`. Capture activity skips `immediate: true` snapshots preserved in samples.
+
+`nt_start_recording` defaults to 100 MiB (`max_bytes`) with optional `max_rows`. The receipt, listing and info include the label, limits, `bytes_written` and `stop_reason`. Early stops log a warning and queue a one-time MCP response warning. Idle stopping has been removed.
 
 Connect target rules: `nt_connect` takes exactly one target — `team_number`, or `server_ip`/`server_port` with the default `server_ip`. An ambiguous target (both `team_number` and a non-default `server_ip`) is refused before any state change; re-targeting a running client is refused (`nt_disconnect` first). The resolved target is reported as `target` in `nt_connect`/`nt_connection_info` responses; the `team_number` path's pyntcore address list is not yet verified against real hardware.
 
