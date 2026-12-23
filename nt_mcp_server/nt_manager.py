@@ -136,6 +136,7 @@ class NTManager:
             ntcore.MultiSubscriber, ntcore.NetworkTableListenerPoller
         ] | None = None
         self._topics_synced: bool = False
+        self._announcement_deadline: float | None = None
 
     def _instance(self) -> ntcore.NetworkTableInstance:
         """Return the lazily created default NetworkTableInstance."""
@@ -228,6 +229,7 @@ class NTManager:
             self._topics_subscription = None
         self._value_subs.clear()
         self._topics_synced = False
+        self._announcement_deadline = None
 
     def _ensure_topics_subscription(
         self,
@@ -476,11 +478,13 @@ class NTManager:
         if not self._client_running or self._topics_synced:
             return
         subscription = self._ensure_topics_subscription()
-        deadline = time.monotonic() + _ANNOUNCE_WAIT_SECONDS
+        if self._announcement_deadline is None:
+            self._announcement_deadline = time.monotonic() + _ANNOUNCE_WAIT_SECONDS
+        deadline = self._announcement_deadline
         # Local publishers can fire the poller before remote announcements.
         while self._topics_subscription is subscription:
             if any(info.name == topic for info in self._instance().getTopicInfo()):
-                break
+                return
             if time.monotonic() >= deadline:
                 break
             yield 0.01

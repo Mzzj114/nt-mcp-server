@@ -614,7 +614,7 @@ async def nt_connect(
     target = manager.target
     start = time.monotonic()
     deadline = start + timeout_seconds
-    while manager.target is target:
+    while manager.target is target and time.monotonic() < deadline:
         if manager.is_connected():
             return {"connected": True, "status": "connected", "target": target}
         remaining = deadline - time.monotonic()
@@ -623,8 +623,6 @@ async def nt_connect(
         await asyncio.sleep(min(_CONNECT_POLL_INTERVAL_SECONDS, remaining))
     diagnostics = manager.connection_info()
     if manager.target is target:
-        if diagnostics["connected"]:
-            return {"connected": True, "status": "connected", "target": target}
         manager.disconnect()
     address = f"team {team_number}" if team_number is not None else server_ip
     return {

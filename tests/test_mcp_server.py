@@ -819,6 +819,29 @@ async def test_nt_connect_timeout_reports_diagnostics(mcp_synced: None) -> None:
 
 
 @pytest.mark.anyio
+async def test_nt_connect_deadline_cleans_up_late_connection(mcp_synced):
+    nt_mcp_server.nt_disconnect()
+    # The native NT thread can finish connecting while the event loop is busy.
+    asyncio.get_running_loop().call_soon(time.sleep, 0.4)
+    result = await nt_mcp_server.nt_connect(timeout_seconds=0.01)
+    assert not result["connected"]
+    assert nt_mcp_server.nt_connection_info()["target"] is None
+    assert (await nt_mcp_server.nt_connect())["connected"]
+
+
+@pytest.mark.anyio
+async def test_cold_store_waits_for_later_announcement(mcp_synced, nt_server):
+    nt_mcp_server.nt_disconnect()
+    assert (await nt_mcp_server.nt_connect())["connected"]
+    first = "/SmartDashboard/test_str"
+    assert (await nt_mcp_server.nt_get_topic_info(first))["info"]
+    second = "/Cold/later"
+    nt_server.getEntry(second).setString("second")
+    result = nt_mcp_server.nt_write_topics({second: False}, strict_type_check=True)
+    assert not result["results"][second] and result["warnings"][second]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("first_call", ["info", "strict_write"])
 async def test_cold_topic_store(mcp_synced, nt_server, first_call):
     nt_mcp_server.nt_disconnect()
