@@ -787,6 +787,24 @@ async def test_nt_connect_timeout_reports_diagnostics(mcp_synced: None) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("first_call", ["info", "strict_write"])
+async def test_cold_topic_store(mcp_synced, nt_server, first_call):
+    nt_mcp_server.nt_disconnect()
+    topic = f"/Cold/{first_call}"
+    nt_server.getEntry(topic).setString("initial")
+    assert (await nt_mcp_server.nt_connect())["connected"]
+    if first_call == "info":
+        info = (await nt_mcp_server.nt_get_topic_info(topic))["info"]
+        assert info["type_str"] == "string"
+        assert "properties" in info
+    else:
+        wrong = nt_mcp_server.nt_write_topics({topic: False}, strict_type_check=True)
+        assert not wrong["results"][topic] and wrong["warnings"][topic]
+        right = nt_mcp_server.nt_write_topics({topic: "ok"}, strict_type_check=True)
+        assert right["results"][topic]
+
+
+@pytest.mark.anyio
 async def test_nt_persistent_subscription(mcp_synced: None) -> None:
     """Persistent subscriptions can be started, polled, and stopped."""
     start = await nt_mcp_server.nt_start_subscription(

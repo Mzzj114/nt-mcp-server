@@ -71,7 +71,7 @@ The server exposes 20 tools (17 live + 3 offline). Every live response includes 
 | `nt_disconnect`         | Stop the client, tear down persistent subscriptions and request active recordings to close.                                                                                                                                                                               |
 | `nt_connection_info`    | Return connection state, remote peers, resolved target and package version.                                                                                                                                                                                               |
 | `nt_read_topics`        | Read one or more exact `topics`. Returns `{connected, values: {topic: value}}`; unknown topics have null values.                                                                                                                                                          |
-| `nt_get_topic_info`     | Return one topic's name, NT type and properties, or null if unknown.                                                                                                                                                                                                      |
+| `nt_get_topic_info`     | Return one topic's name, NT type and properties, or null if unknown. Like `nt_list_topics`, discovery needs a first published value; an uninitialized publisher can look absent. |
 | `nt_write_topics`       | Publish an `updates` map, including a single-entry map. Returns per-topic `results` and `warnings`. `strict_type_check=True` refuses known type mismatches. Writes are not atomic.                                                                                        |
 | `nt_list_topics`        | Discover live topic names with optional `prefix`, `regex` and `wildcard` filters.                                                                                                                                                                                         |
 | `nt_sample`             | Observe selected updates for `duration` seconds (up to 60). Defaults to `output="summary"`; `output="samples"` returns timestamp/value rows. Returns `samples` keyed by topic, `rows`, `total_rows` and `truncated`.                                                      |
@@ -232,6 +232,10 @@ python -m robotpy sim
 ```
 
 Then use `nt_connect` with its defaults to connect to `127.0.0.1:5810`.
+
+NT4 deduplicates consecutive identical writes. For repeated triggers, vary the
+value so subscribers see a change. An update or timestamp alone does not
+acknowledge command execution.
 
 For a real robot, connect the development machine to the robot network and call `nt_connect` with `team_number`. If the agent also needs Internet access, use separate network adapters—for example, Wi-Fi for Internet and Ethernet or a USB network adapter for the robot—and configure routing if needed.
 

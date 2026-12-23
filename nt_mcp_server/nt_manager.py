@@ -11,7 +11,7 @@ import asyncio
 import fnmatch
 import re
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
@@ -213,6 +213,7 @@ class NTManager:
         inst.startClient4(identity)
         self._client_running = True
         self._target = target
+        self.ensure_topic_store()
 
     def disconnect(self) -> None:
         """Stop the NT4 client. Idempotent; safe before any connect."""
@@ -470,13 +471,31 @@ class NTManager:
             await asyncio.sleep(poll_interval)
             snapshot = entry.getValue()
 
+    def _announcement_wait(self, topic: str) -> Iterator[float]:
+        """Share one bounded cold-start wait across sync and async lookups."""
+        if not self._client_running or self._topics_synced:
+            return
+        subscription = self._ensure_topics_subscription()
+        deadline = time.monotonic() + _ANNOUNCE_WAIT_SECONDS
+        # Local publishers can fire the poller before remote announcements.
+        while self._topics_subscription is subscription:
+            if any(info.name == topic for info in self._instance().getTopicInfo()):
+                break
+            if time.monotonic() >= deadline:
+                break
+            yield 0.01
+        if self._topics_subscription is subscription:
+            self._topics_synced = True
+
     async def get_info(self, topic: str) -> dict | None:
         """Return JSON-serializable metadata for ``topic`` or ``None``.
 
         ``{"name": str, "type_str": str, "properties": str}`` built from
         the matching ``TopicInfo``; ``None`` if the topic is not published.
-        Pure store read — no polling, so the coroutine never yields.
+        Wait briefly for initial announcements on a fresh connection.
         """
+        for delay in self._announcement_wait(topic):
+            await asyncio.sleep(delay)
         for info in self._instance().getTopicInfo():
             if info.name == topic:
                 return {
@@ -488,6 +507,8 @@ class NTManager:
 
     def _topic_type_str(self, topic: str) -> str | None:
         """Return the published type string for ``topic``, or ``None``."""
+        for delay in self._announcement_wait(topic):
+            time.sleep(delay)
         for info in self._instance().getTopicInfo():
             if info.name == topic:
                 return info.type_str

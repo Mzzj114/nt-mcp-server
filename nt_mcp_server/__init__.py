@@ -714,6 +714,8 @@ async def nt_read_topics(
 async def nt_get_topic_info(topic: TopicName) -> dict:
     """Return a topic's name, NT type and properties, or null if unknown.
 
+    NT4 announces topics after the first published value. Until then
+    an uninitialized publisher looks absent.
     Returns ``{"connected": bool, "info": {...} | null}``.
     ``nt_read_topics`` returns current values.
     """
@@ -752,6 +754,8 @@ def nt_write_topics(
     Response:
     ``{"connected": bool, "results": {topic: bool}, "warnings": {topic: str | null}}``.
     Writes are not atomic; partial success is reported per topic.
+    NT4 deduplicates identical consecutive writes. Vary repeated triggers
+    to produce change events. An update or timestamp does not confirm execution.
     ``nt_get_topic_info`` exposes the existing NT type for mismatch checks.
     """
     if not manager.is_connected():
@@ -780,6 +784,8 @@ async def nt_list_topics(
 ) -> dict:
     """Return topic names, filtered by prefix, regex, and/or wildcard.
 
+    NT4 announces topics after the first published value. Until then
+    an uninitialized publisher looks absent.
     Response: ``{"connected": bool, "topics": [...]}``.
     """
     if not manager.is_connected():
