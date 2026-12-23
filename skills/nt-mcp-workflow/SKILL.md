@@ -32,12 +32,9 @@ Mix modes freely when a problem sits between them.
 
 ## Capture telemetry
 
-Offline analysis starts with a recording. Both capture paths write the same NDJSON format.
+- `nt_start_recording` / `nt_stop_recording` — start immediately, perform the test, then stop to close the file and receive a compact receipt (`recording_id`, `path`, timing, `rows`, `topic_count`, ...) with no sample values. Discover topics with `nt_get_recording_info` and query values with `nt_query_recording` after stopping. Also covered in `references/recording.md`.
 
-- **Standalone CLI.** `nt-recorder` runs outside the MCP server until you stop it or its timer expires. Use it for long runs, background captures, or recording before an agent connects. See `references/recording.md` for flags, detached Windows startup, and shutdown commands.
-- **MCP recording tools.** `nt_start_recording` starts immediately and returns a handle. Run the test, then call `nt_stop_recording` to close the file and get a value-free receipt with `recording_id`, `path`, timing, `rows`, and `topic_count`. Discover topics with `nt_get_recording_info` and read values with `nt_query_recording` after stopping. Details are in `references/recording.md`.
-
-For a short inline check, `nt_sample` returns summary stats by default, or bounded raw rows with `output="samples"`. The server exposes 20 tools. Both single and batch topic access go through `nt_read_topics` and `nt_write_topics`.
+Use `nt_read_topics` for current values and recordings to observe changes over time. Use `nt_wait_for_value` for a single topic condition with an optional `match_value` or `wait_for_change=True`. The server exposes 17 tools (14 live and 3 offline); single and batch access both use `nt_read_topics` / `nt_write_topics`.
 
 Read `references/analysis-gotchas.md` before drawing conclusions from a recording. Disabled windows, sampling aliasing, and silent assumptions about truncated data have caused real misdiagnoses.
 

@@ -11,13 +11,14 @@ import asyncio
 import fnmatch
 import re
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 import ntcore
 
-from .nt_types import TopicSelector, array_kind, summarize, to_jsonable, type_warning
+from .nt_structs import decode
+from .nt_types import TopicSelector, array_kind, to_jsonable, type_warning
 
 try:  # assert_never: typing on 3.11+, typing_extensions on 3.10
     from typing import assert_never
@@ -68,11 +69,14 @@ def _package_version() -> str:
 
 
 class StreamDecimator:
-    """Stateful per-topic sample filter shared by live and file capture.
+    """Stateful per-topic sample filter shared by recording and replay.
 
-    Drops samples arriving within ``sample_interval`` of the last kept event,
-    or whose numeric delta is at most ``change_only`` (booleans and non-numeric
-    values check equality). Dropped samples never update per-topic state.
+    ``keep(topic, value, time_seconds)`` returns ``False`` when the sample
+    must be dropped: ``sample_interval`` keeps at most one sample per topic
+    per interval (using the event timestamp); ``change_only`` skips samples
+    whose numeric value changed by ``<= change_only`` (bools always compare
+    by equality, as do non-numeric values). A dropped sample never updates
+    the per-topic state.
     """
 
     def __init__(
@@ -125,10 +129,12 @@ class NTManager:
         self._client_running: bool = False
         self._target: dict[str, Any] | None = None
         self._value_subs: dict[str, ntcore.GenericSubscriber] = {}
+        self._schemas: ntcore.MultiSubscriber | None = None
         self._topics_subscription: tuple[
             ntcore.MultiSubscriber, ntcore.NetworkTableListenerPoller
         ] | None = None
         self._topics_synced: bool = False
+        self._announcement_deadline: float | None = None
 
     def _instance(self) -> ntcore.NetworkTableInstance:
         """Return the lazily created default NetworkTableInstance."""
@@ -200,6 +206,7 @@ class NTManager:
         inst.startClient4(identity)
         self._client_running = True
         self._target = target
+        self.ensure_topic_store()
 
     def disconnect(self) -> None:
         """Stop the NT4 client. Idempotent; safe before any connect."""
@@ -213,7 +220,11 @@ class NTManager:
             poller.close()
             self._topics_subscription = None
         self._value_subs.clear()
+        if self._schemas is not None:
+            self._schemas.close()
+            self._schemas = None
         self._topics_synced = False
+        self._announcement_deadline = None
 
     def _ensure_topics_subscription(
         self,
@@ -235,6 +246,7 @@ class NTManager:
                 subscriber, ntcore.EventFlags.kTopic | ntcore.EventFlags.kImmediate
             )
             self._topics_subscription = (subscriber, poller)
+            self._schemas = ntcore.MultiSubscriber(inst, ["/.schema/struct:"])
         return self._topics_subscription
 
     def ensure_topic_store(self) -> None:
@@ -333,6 +345,22 @@ class NTManager:
                 pass
         return value
 
+    def _normalize(self, topic: str, value: Any) -> Any:
+        if not isinstance(value, (bytes, bytearray, memoryview)):
+            return to_jsonable(value)
+        inst = self._instance()
+
+        def schema(name):
+            raw = inst.getEntry("/.schema/struct:" + name).getValue()
+            if not raw.isValid():
+                return None
+            text = raw.value()
+            if isinstance(text, bytes):
+                return text.decode()
+            return text if isinstance(text, str) else ""
+
+        return decode(inst.getTopic(topic).getTypeString() or "raw", bytes(value), schema)
+
     async def get(self, topic: str) -> Any:
         """Return the JSON-normalized value of ``topic`` or ``None``.
 
@@ -341,7 +369,7 @@ class NTManager:
         and polling behavior.
         """
         value = await self._get_value(topic)
-        return to_jsonable(value.value()) if value.isValid() else None
+        return self._normalize(topic, value.value()) if value.isValid() else None
 
     async def get_multiple(self, topics: list[str]) -> dict[str, Any]:
         """Return ``{topic: value}`` for each topic.
@@ -364,7 +392,7 @@ class NTManager:
         for topic in topics:
             snapshot = await self._get_value(topic)
             valid = snapshot.isValid()
-            values[topic] = to_jsonable(snapshot.value()) if valid else None
+            values[topic] = self._normalize(topic, snapshot.value()) if valid else None
             local_time = snapshot.time() if valid else 0
             server_time = snapshot.server_time() if valid else 0
             # In pinned NT Value factories, 1 is a local value's placeholder,
@@ -388,7 +416,7 @@ class NTManager:
         snapshot = await self._get_value(topic)
         if not snapshot.isValid():
             return None, 0
-        return to_jsonable(snapshot.value()), snapshot.time()
+        return self._normalize(topic, snapshot.value()), snapshot.time()
 
     async def wait_for_value(
         self,
@@ -398,32 +426,54 @@ class NTManager:
         until: Callable[[Any], bool] | None = None,
         after_time_us: int | None = None,
         poll_interval: float = 0.01,
+        scoped: bool = False,
+        wait_for_change: bool = False,
     ) -> dict[str, Any]:
         """Poll ``topic`` until ``until(value)`` holds or ``timeout`` expires.
 
-        Returns ``{"found", "value", "time_us", "elapsed_seconds"}``, always
-        reporting the last observed value. Subscribes via ``_get_value`` on the
-        first read, then polls the local snapshot. Pass ``after_time_us`` to
-        ignore snapshots whose local timestamp is not strictly newer.
+        Returns ``{"found": bool, "value": Any, "time_us": int,
+        "elapsed_seconds": float}``. By default use the existing read cache
+        and its initial synchronization wait. ``scoped`` limits subscription
+        lifetime and the first read to this call's deadline. With ``until``
+        set to ``None`` the wait ends as soon as a valid value is seen.
+
+        ``after_time_us`` raises the bar from "a valid value" to "a value
+        newer than this local timestamp": a snapshot whose ``time()`` is not
+        greater is ignored. Pass the value returned by an earlier
+        ``get_value_with_time`` to refuse a retained reply and require a
+        fresh one. The last observed value is always returned, including on
+        timeout.
         """
         start = time.monotonic()
         deadline = start + timeout
-        entry = self._instance().getEntry(topic)
-        snapshot = await self._get_value(topic)
+        if wait_for_change:
+            # An older update may still be in transit when we subscribe.
+            after_time_us = max(after_time_us or 0, ntcore._now())
+        if scoped:
+            subscriber = self._instance().getTopic(topic).genericSubscribe()
+            read = subscriber.get
+            snapshot = read()
+        else:
+            read = self._instance().getEntry(topic).getValue
+            snapshot = await self._get_value(topic)
+        if wait_for_change and snapshot.isValid():
+            after_time_us = max(after_time_us or 0, snapshot.time())
         while True:
             valid = snapshot.isValid()
-            value = to_jsonable(snapshot.value()) if valid else None
+            value = self._normalize(topic, snapshot.value()) if valid else None
             is_newer = after_time_us is None or (
                 valid and snapshot.time() > after_time_us
             )
-            if valid and is_newer and (until is None or until(value)):
+            now = time.monotonic()
+            if (not scoped or now < deadline) and valid and is_newer and (
+                until is None or until(value)
+            ):
                 return {
                     "found": True,
                     "value": value,
                     "time_us": snapshot.time(),
                     "elapsed_seconds": time.monotonic() - start,
                 }
-            now = time.monotonic()
             if now >= deadline:
                 return {
                     "found": False,
@@ -431,14 +481,36 @@ class NTManager:
                     "time_us": snapshot.time() if valid else 0,
                     "elapsed_seconds": now - start,
                 }
-            await asyncio.sleep(poll_interval)
-            snapshot = entry.getValue()
+            await asyncio.sleep(min(poll_interval, deadline - now))
+            snapshot = read()
+
+    def _announcement_wait(self, topic: str) -> Iterator[float]:
+        """Share one bounded cold-start wait across sync and async lookups."""
+        if not self._client_running or self._topics_synced:
+            return
+        subscription = self._ensure_topics_subscription()
+        if self._announcement_deadline is None:
+            self._announcement_deadline = time.monotonic() + _ANNOUNCE_WAIT_SECONDS
+        deadline = self._announcement_deadline
+        # Local publishers can fire the poller before remote announcements.
+        while self._topics_subscription is subscription:
+            if any(info.name == topic for info in self._instance().getTopicInfo()):
+                return
+            if time.monotonic() >= deadline:
+                break
+            yield 0.01
+        if self._topics_subscription is subscription:
+            self._topics_synced = True
 
     async def get_info(self, topic: str) -> dict | None:
         """Return ``{"name", "type_str", "properties"}`` for ``topic``, or ``None``.
 
-        Pure local store read with no polling.
+        ``{"name": str, "type_str": str, "properties": str}`` built from
+        the matching ``TopicInfo``; ``None`` if the topic is not published.
+        Wait briefly for initial announcements on a fresh connection.
         """
+        for delay in self._announcement_wait(topic):
+            await asyncio.sleep(delay)
         for info in self._instance().getTopicInfo():
             if info.name == topic:
                 return {
@@ -450,6 +522,8 @@ class NTManager:
 
     def _topic_type_str(self, topic: str) -> str | None:
         """Return the published type string for ``topic``, or ``None``."""
+        for delay in self._announcement_wait(topic):
+            time.sleep(delay)
         for info in self._instance().getTopicInfo():
             if info.name == topic:
                 return info.type_str
@@ -513,24 +587,16 @@ class NTManager:
             warnings[topic] = res["warning"]
         return {"results": results, "warnings": warnings}
 
-    async def subscribe_stream(
-        self,
-        prefixes: list[str] | None = None,
-        topics: list[str] | None = None,
-        regex: str | None = None,
-        wildcard: str | None = None,
-    ) -> AsyncIterator[tuple[str, Any, float]]:
-        """Yield matching ``(topic, value, time_seconds)`` updates until closed.
-
-        Allocates a fresh ``MultiSubscriber`` and ``NetworkTableListenerPoller``
-        per call and closes both on exit. Emits initial values via
-        ``kImmediate`` followed by ``kValueAll`` updates. Selectors OR within
-        lists and AND across kinds; at least one selector is required.
-        """
+    async def subscribe_events(
+        self, prefixes=None, topics=None, regex=None, wildcard=None
+    ) -> AsyncIterator[tuple[str, Any, float, bool]]:
+        """Include initial snapshots for consumers that preserve provenance."""
         selector = TopicSelector(prefixes, topics, regex, wildcard)
         if selector.empty:
             raise ValueError("at least one topic selector is required")
         inst = self._instance()
+        started = ntcore._now()
+        seen = set()
         subscriber = ntcore.MultiSubscriber(
             inst, selector.subscription_prefixes, ntcore.PubSubOptions()
         )
@@ -547,57 +613,21 @@ class NTManager:
                         topic = data.topic.getName()
                         if not selector.matches(topic):
                             continue
+                        # Cold subscriptions receive the server's retained value
+                        # as a remote update, after local kImmediate delivery.
+                        timestamp = data.value.last_change()
+                        immediate = event.is_(ntcore.EventFlags.kImmediate) or (
+                            topic not in seen and 0 < timestamp < started
+                        )
+                        seen.add(topic)
                         yield (
                             topic,
-                            to_jsonable(data.value.value()),
-                            data.value.last_change() / 1_000_000.0,
+                            self._normalize(topic, data.value.value()),
+                            timestamp / 1_000_000.0,
+                            immediate,
                         )
                 else:
                     await asyncio.sleep(0.02)
         finally:
             subscriber.close()
             poller.close()
-
-    async def subscribe(
-        self,
-        prefixes: list[str] | None = None,
-        duration: float = 10.0,
-        sample_interval: float | None = None,
-        change_only: float | None = None,
-        format: str = "samples",
-        limit: int | None = None,
-        topics: list[str] | None = None,
-        regex: str | None = None,
-        wildcard: str | None = None,
-    ) -> dict[str, Any]:
-        """Collect matching live updates for ``duration`` seconds.
-
-        Returns ``{topic: samples | summary}`` with optional ``sample_interval``
-        and ``change_only`` decimation, per-topic ``limit``, and
-        ``format="summary"`` reduction. Uses ``asyncio.timeout`` alongside a
-        monotonic check so both idle and busy streams stop on time.
-        """
-        results: dict[str, list[dict]] = {}
-        end = time.monotonic() + duration
-        decimator = StreamDecimator(
-            sample_interval=sample_interval, change_only=change_only
-        )
-        try:
-            async with asyncio.timeout(duration):
-                async for topic, value, time_seconds in self.subscribe_stream(
-                    prefixes, topics, regex, wildcard
-                ):
-                    if not decimator.keep(topic, value, time_seconds):
-                        continue
-                    results.setdefault(topic, []).append(
-                        {"time": time_seconds, "value": value}
-                    )
-                    if time.monotonic() >= end:
-                        break
-        except TimeoutError:
-            pass
-        if limit is not None:
-            results = {topic: samples[:limit] for topic, samples in results.items()}
-        if format == "summary":
-            return {topic: summarize(samples) for topic, samples in results.items()}
-        return results

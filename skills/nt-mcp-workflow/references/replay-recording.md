@@ -6,8 +6,7 @@ The MCP server host reads recordings from `NT_RECORDINGS_DIR`, defaulting to `./
 
 ## 0. Produce a recording
 
-- Run the `nt-recorder` CLI until stopped or until `--duration` expires.
-- Call `nt_start_recording(prefixes=[...])` to get an id immediately, run the test, then call `nt_stop_recording(recording_id)` to close the file and get a value-free receipt.
+- `nt_start_recording(prefixes=[...])` returns an ID immediately. Perform the test, then `nt_stop_recording(recording_id)` closes the file and returns its receipt without sample values.
 
 Always stop the recording before querying it. Reuse the id from the receipt instead of listing files again. See `references/recording.md`.
 

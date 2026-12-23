@@ -113,14 +113,14 @@ def array_kind(values: list[Any]) -> ArrayKind | None:
 def to_jsonable(value: Any) -> Any:
     """Normalize a value into a JSON-serializable primitive.
 
-    - ``bytes``/``bytearray``/``memoryview`` -> ``None`` (raw NT topics are
-      unsupported; bytes must never leak into tool output).
+    - Buffers without NT schema context become explicit raw markers.
     - numpy scalars -> ``float``/``int``/``bool``/``str`` via casts.
     - numpy arrays -> ``list`` (recursively normalized).
     - ``list``/``tuple``/``dict`` recurse; anything else passes through.
     """
     if isinstance(value, (bytes, bytearray, memoryview)):
-        return None
+        return {"type_str": "raw", "byte_length": memoryview(value).nbytes,
+                "reason": "unsupported_type"}
     if np is not None:
         if isinstance(value, np.bool_):
             return bool(value)
@@ -265,6 +265,23 @@ def type_warning(value: Any, type_str: str) -> str | None:
     return None
 
 
+def round_robin_rows(
+    groups: Iterable[tuple[str, list[Any]]],
+) -> Iterable[tuple[str, Any]]:
+    """Visit one row per active topic per pass, in each topic's source order."""
+    active = [(topic, iter(rows)) for topic, rows in groups]
+    while active:
+        pending = []
+        for topic, rows in active:
+            try:
+                row = next(rows)
+            except StopIteration:
+                continue
+            yield topic, row
+            pending.append((topic, rows))
+        active = pending
+
+
 def enforce_max_chars(
     response: dict[str, Any],
     container_key: str,
@@ -272,15 +289,26 @@ def enforce_max_chars(
 ) -> dict[str, Any]:
     """Trim rows in ``response[container_key]`` so JSON output stays <= ``max_chars``.
 
-    Handles either a flat list or a ``{topic: list}`` dict, leaving non-list
-    entries untouched. Visits topics in sorted order and keeps each row whose
-    JSON length plus a 2-char separator margin fits the remaining budget; skips
-    oversized rows without stopping the scan. If topic keys alone exceed the
-    ceiling, drops whole topics from the end of sorted order until the empty
-    envelope fits.
+    ``response`` is a JSON-able envelope whose ``container_key`` field holds
+    either a flat list of rows or a dict of
+    topic -> list of rows (``nt_query_recording`` topics).
+    Rows that do not fit the ceiling are dropped; non-list
+    values (summaries) are never touched, and a container with none is
+    returned unchanged.
 
-    Returns a new dict without mutating ``response``, updating ``rows`` (when
-    present) and setting ``truncated=True`` if anything was dropped.
+    Visit one row per topic in sorted name order each round, preserving
+    list order. Each row is serialized exactly once to learn its
+    size (a row's ``value`` may be a large nested list/dict, so the cost is
+    never assumed constant), and a row is kept iff its serialized size plus
+    separator fits the remaining budget. A skipped row does not stop
+    the scan — a smaller later row can still fit. If the topic keys alone
+    overflow the ceiling, whole topics are dropped from the end of the
+    sorted order (alphabetically-last first) until the empty envelope fits.
+
+    Returns a new envelope; the input is not mutated. ``rows`` (when present)
+    is recomputed to the rows that actually remain, and ``truncated`` is
+    forced True whenever any row or topic was dropped. ``total_rows`` and
+    every other field pass through untouched.
     """
     container = response.get(container_key)
     if isinstance(container, list):
@@ -310,30 +338,33 @@ def enforce_max_chars(
         }
     remaining = max_chars - len(json.dumps(emptied))
 
-    kept_rows: dict[str, list[Any]] = {}
+    kept_rows: dict[str, list[Any]] = {topic: [] for topic, _ in groups}
     kept_count = 0
-    total_count = 0
-    for topic, rows in groups:
-        survivors: list[Any] = []
-        for row in rows:
-            total_count += 1
-            cost = len(json.dumps(row)) + 2
-            if cost <= remaining:
-                remaining -= cost
-                survivors.append(row)
-        kept_rows[topic] = survivors
-        kept_count += len(survivors)
+    total_count = sum(len(rows) for _, rows in groups)
 
     dropped_topics = 0
     if remaining < 0 and not flat:
-        # Topic keys alone exceed the ceiling; drop topics from the end until
-        # the empty envelope fits.
+        # Topic keys alone overflow the ceiling: drop whole topics from the
+        # end of the sorted order. Dropping shrinks the overhead, so the
+        # freed cost includes the separator except for the very last key.
         for topic, _ in reversed(groups):
             if remaining >= 0:
                 break
-            remaining += len(json.dumps({topic: []})) + 2
+            remaining += len(json.dumps({topic: []}))
             del kept_rows[topic]
             dropped_topics += 1
+            if dropped_topics == len(container):
+                remaining -= 2
+
+    retained = groups[: len(groups) - dropped_topics]
+    for topic, row in round_robin_rows(retained):
+        survivors = kept_rows[topic]
+        # Preserve the flat list's existing first-row separator allowance.
+        cost = len(json.dumps(row)) + (2 if flat or survivors else 0)
+        if cost <= remaining:
+            remaining -= cost
+            survivors.append(row)
+            kept_count += 1
 
     result = dict(response)
     if flat:

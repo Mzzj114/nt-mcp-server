@@ -38,19 +38,10 @@ Give the sim or robot a few seconds to boot before connecting.
 
 ## 4. Drive and observe
 
-1. Call `nt_write_topics(updates={...})` to publish inputs like a `/SmartDashboard/MCP/*` setpoint.
-2. Call `nt_sample` to watch telemetry for a fixed window up to 60 seconds. It defaults to `output="summary"`, returning stats over retained samples, while `output="samples"` returns raw timestamp and value rows under `samples`, keyed by topic.
-   - `limit` caps retained samples per topic, defaulting to no per-topic cap. `max_rows` caps total rows at 5000 by default and maximum.
-   - Both modes obey a 60,000-character ceiling and report any clipping via `rows`, `total_rows`, and `truncated`.
-   - Select topics with `prefixes`, exact `topics`, `regex`, or `wildcard`. Entries inside one list OR together, and different selector kinds AND together. Bare `"/"` requires a narrowing selector.
-   - `sample_interval` decimates events, and `change_only` skips small numeric changes or unchanged non-numeric values.
-   - Example: `nt_sample(topics=["/SmartDashboard/Swerve/Pose X"], duration=3, sample_interval=0.5)`.
-
-   For a human-controlled test, call `nt_start_recording` to return immediately, run the test, then call `nt_stop_recording(recording_id)` to close the file and get a receipt. Analyze the saved file with `nt_get_recording_info` and `nt_query_recording`. See `references/recording.md`.
-
-   For repeated live checks, open a bounded buffer with `nt_start_subscription`, read it with `nt_poll_subscription`, and close it with `nt_stop_subscription`.
-
-3. Call `nt_disconnect` when you finish.
+1. For a time window, call `nt_start_recording(topics=[...])` before changing inputs. Keep the returned `recording_id`.
+2. Publish the test inputs with `nt_write_topics(updates={...})`. Use `nt_read_topics` for current values or `nt_wait_for_value` for a single condition.
+3. If recording, call `nt_stop_recording(recording_id)` and check the receipt. Once closed, query `nt_query_recording(recording_id=..., topics=[...], output="summary")`. Use `output="samples"` for raw rows. Check `truncated` before drawing conclusions. See `references/recording.md`.
+4. `nt_disconnect` — tear down the connection when finished.
 
 ## 5. Use the debug channel when topics are not enough
 
@@ -105,9 +96,9 @@ Keep using topic tools for `/SmartDashboard/MCP/*` inputs and published telemetr
 ### MCP tuning loop
 
 1. Connect to the robot.
-2. Write candidate P, I, D gains and a target velocity.
-3. Start a subscription on the actual velocity topic.
-4. Set `/SmartDashboard/MCP/tuneShooterPID/run` to `true`.
-5. Wait a few seconds, then set `run` to `false`.
-6. Poll the subscription and inspect the response curve.
-7. Repeat from step 2 until tuned, then stop and clean up.
+2. Set new P, I, D values and a target velocity.
+3. Call `nt_start_recording` with the actual velocity topic.
+4. Start the command by setting `/SmartDashboard/MCP/tuneShooterPID/run` to `true`.
+5. Let it run for a few seconds, then set `run` to `false`.
+6. Call `nt_stop_recording`, then use `nt_query_recording` to compare the velocity samples with the target.
+7. If more tuning is needed, go back to step 2; otherwise stop and clean up.

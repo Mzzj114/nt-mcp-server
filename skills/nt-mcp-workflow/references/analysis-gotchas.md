@@ -40,15 +40,15 @@ During the MK4i investigation, sign-correlation checks contradicted each other u
 
 ## 4. Both NT3 and NT4 ports may be open
 
-FRC robots often run NT3 on port 1735 alongside NT4 on port 5810 for legacy dashboard support. Both `nt-mcp-server` and `nt-recorder` default to port 5810 and speak NT4. If you connect to a real robot and receive nothing, check that you targeted port 5810 instead of 1735.
+FRC robots often have both NT3 (port 1735) and NT4 (port 5810) servers running simultaneously. `nt-mcp-server` defaults to port 5810 (NT4). If you are connecting to a real robot and getting no data, verify you are hitting port 5810, not 1735.
 
 ## 5. Never read an active recording
 
-The offline reader functions (`get_history`, `subscribe_offline`, `list_recordings`) have no writer detection. They open the file and read whatever is on disk. Reading while a `Recorder` still appends lines exposes half-written lines and a growing file, causing JSON parse errors or silently incomplete results.
+The offline reader functions (`subscribe_offline`, `list_recordings`, etc.) have no writer detection. They open the file and read whatever is on disk. Reading while a `Recorder` still appends lines exposes half-written lines and a growing file, causing JSON parse errors or silently incomplete results.
 
-The MCP tools `nt_get_recording_info` and `nt_query_recording` refuse recordings managed by the same MCP server, though they cannot detect an external CLI recorder. Always stop the recorder before reading its file. If you started a detached CLI recorder on Windows, run the stop command first.
+The MCP tools `nt_get_recording_info` and `nt_query_recording` reject active recordings managed by that MCP server. Close any external writer before reading its file.
 
-We hit this directly during testing when an agent analyzed a live recording and got garbled data.
+This was a real failure mode during the investigation: an agent tried to analyze a recording while the recorder was still running and got garbled results.
 
 ## 6. Truncation is explicit
 
