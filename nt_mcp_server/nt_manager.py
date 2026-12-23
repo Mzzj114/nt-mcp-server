@@ -11,7 +11,7 @@ import asyncio
 import fnmatch
 import re
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
@@ -136,6 +136,7 @@ class NTManager:
             ntcore.MultiSubscriber, ntcore.NetworkTableListenerPoller
         ] | None = None
         self._topics_synced: bool = False
+        self._announcement_deadline: float | None = None
 
     def _instance(self) -> ntcore.NetworkTableInstance:
         """Return the lazily created default NetworkTableInstance."""
@@ -213,6 +214,7 @@ class NTManager:
         inst.startClient4(identity)
         self._client_running = True
         self._target = target
+        self.ensure_topic_store()
 
     def disconnect(self) -> None:
         """Stop the NT4 client. Idempotent; safe before any connect."""
@@ -227,6 +229,7 @@ class NTManager:
             self._topics_subscription = None
         self._value_subs.clear()
         self._topics_synced = False
+        self._announcement_deadline = None
 
     def _ensure_topics_subscription(
         self,
@@ -425,14 +428,15 @@ class NTManager:
         until: Callable[[Any], bool] | None = None,
         after_time_us: int | None = None,
         poll_interval: float = 0.01,
+        scoped: bool = False,
+        wait_for_change: bool = False,
     ) -> dict[str, Any]:
         """Poll ``topic`` until ``until(value)`` holds or ``timeout`` elapses.
 
         Returns ``{"found": bool, "value": Any, "time_us": int,
-        "elapsed_seconds": float}``. The first read subscribes to the topic
-        via ``_get_value``; later iterations re-read the local snapshot,
-        yielding via ``await asyncio.sleep(poll_interval)``, so a *new*
-        value is observed rather than merely a valid one. With ``until``
+        "elapsed_seconds": float}``. By default use the existing read cache
+        and its initial synchronization wait. ``scoped`` limits subscription
+        lifetime and the first read to this call's deadline. With ``until``
         set to ``None`` the wait ends as soon as a valid value is seen.
 
         ``after_time_us`` raises the bar from "a valid value" to "a value
@@ -444,22 +448,34 @@ class NTManager:
         """
         start = time.monotonic()
         deadline = start + timeout
-        entry = self._instance().getEntry(topic)
-        snapshot = await self._get_value(topic)
+        if wait_for_change:
+            # An older update may still be in transit when we subscribe.
+            after_time_us = max(after_time_us or 0, ntcore._now())
+        if scoped:
+            subscriber = self._instance().getTopic(topic).genericSubscribe()
+            read = subscriber.get
+            snapshot = read()
+        else:
+            read = self._instance().getEntry(topic).getValue
+            snapshot = await self._get_value(topic)
+        if wait_for_change and snapshot.isValid():
+            after_time_us = max(after_time_us or 0, snapshot.time())
         while True:
             valid = snapshot.isValid()
             value = to_jsonable(snapshot.value()) if valid else None
             is_newer = after_time_us is None or (
                 valid and snapshot.time() > after_time_us
             )
-            if valid and is_newer and (until is None or until(value)):
+            now = time.monotonic()
+            if (not scoped or now < deadline) and valid and is_newer and (
+                until is None or until(value)
+            ):
                 return {
                     "found": True,
                     "value": value,
                     "time_us": snapshot.time(),
                     "elapsed_seconds": time.monotonic() - start,
                 }
-            now = time.monotonic()
             if now >= deadline:
                 return {
                     "found": False,
@@ -467,16 +483,36 @@ class NTManager:
                     "time_us": snapshot.time() if valid else 0,
                     "elapsed_seconds": now - start,
                 }
-            await asyncio.sleep(poll_interval)
-            snapshot = entry.getValue()
+            await asyncio.sleep(min(poll_interval, deadline - now))
+            snapshot = read()
+
+    def _announcement_wait(self, topic: str) -> Iterator[float]:
+        """Share one bounded cold-start wait across sync and async lookups."""
+        if not self._client_running or self._topics_synced:
+            return
+        subscription = self._ensure_topics_subscription()
+        if self._announcement_deadline is None:
+            self._announcement_deadline = time.monotonic() + _ANNOUNCE_WAIT_SECONDS
+        deadline = self._announcement_deadline
+        # Local publishers can fire the poller before remote announcements.
+        while self._topics_subscription is subscription:
+            if any(info.name == topic for info in self._instance().getTopicInfo()):
+                return
+            if time.monotonic() >= deadline:
+                break
+            yield 0.01
+        if self._topics_subscription is subscription:
+            self._topics_synced = True
 
     async def get_info(self, topic: str) -> dict | None:
         """Return JSON-serializable metadata for ``topic`` or ``None``.
 
         ``{"name": str, "type_str": str, "properties": str}`` built from
         the matching ``TopicInfo``; ``None`` if the topic is not published.
-        Pure store read — no polling, so the coroutine never yields.
+        Wait briefly for initial announcements on a fresh connection.
         """
+        for delay in self._announcement_wait(topic):
+            await asyncio.sleep(delay)
         for info in self._instance().getTopicInfo():
             if info.name == topic:
                 return {
@@ -488,6 +524,8 @@ class NTManager:
 
     def _topic_type_str(self, topic: str) -> str | None:
         """Return the published type string for ``topic``, or ``None``."""
+        for delay in self._announcement_wait(topic):
+            time.sleep(delay)
         for info in self._instance().getTopicInfo():
             if info.name == topic:
                 return info.type_str

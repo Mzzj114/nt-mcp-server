@@ -21,7 +21,7 @@ from pydantic import Field
 
 from .nt_manager import NTConnectError, NTManager
 from .nt_debug import DebugClient
-from .nt_types import TopicSelector, enforce_max_chars, summarize
+from .nt_types import TopicSelector, enforce_max_chars, round_robin_rows, summarize
 from . import nt_recorder
 
 mcp = FastMCP("NetworkTables")
@@ -448,38 +448,54 @@ def _clip_topic_rows(
     list empties) and the number of rows kept.
     """
     kept = 0
-    clipped: dict[str, list[Any]] = {}
-    for topic, rows in topics.items():
+    clipped: dict[str, list[Any]] = {topic: [] for topic in topics}
+    for topic, row in round_robin_rows(sorted(topics.items())):
         if kept >= max_rows:
-            clipped[topic] = rows[:0]
-            continue
-        room = max_rows - kept
-        if len(rows) > room:
-            clipped[topic] = rows[:room]
-            kept += room
-        else:
-            clipped[topic] = rows
-            kept += len(rows)
+            break
+        clipped[topic].append(row)
+        kept += 1
     return clipped, kept
 
 
 def _bounded_events(response: dict, key: str, output: str, max_rows: int) -> dict:
-    """Apply row and character budgets before reducing selected rows to summaries."""
-    rows = sum(len(items) for items in response[key].values())
+    """Share source rows fairly and charge characters only for returned data."""
+    source = response[key]
+    rows = sum(len(items) for items in source.values())
     if rows > max_rows:
         response[key], rows = _clip_topic_rows(response[key], max_rows)
     response["rows"] = rows
     response["truncated"] = rows < response["total_rows"]
-    response = enforce_max_chars(response, key, _MAX_RESPONSE_CHARS)
-    if output == "summary":
-        response[key] = {
-            topic: summarize(items) for topic, items in response[key].items()
-        }
-        # A last_value can itself be large; summaries also need the ceiling.
-        while response[key] and len(json.dumps(response)) > _MAX_RESPONSE_CHARS:
-            topic = next(reversed(response[key]))
-            response["rows"] -= response[key].pop(topic)["count"]
-            response["truncated"] = True
+    if output != "summary":
+        return enforce_max_chars(response, key, _MAX_RESPONSE_CHARS)
+
+    summaries = {
+        topic: summarize(items)
+        for topic, items in response[key].items()
+        if items or not source[topic]
+    }
+    response[key] = summaries
+    dropped = len(source) - len(summaries)
+    # A singleton object's braces cost the same as the separator between
+    # entries. Measure each summary once, even for many huge last_values.
+    sizes = {
+        topic: len(json.dumps({topic: stats}))
+        for topic, stats in summaries.items()
+    }
+    content_size = sum(sizes.values())
+    overhead = len(json.dumps({**response, key: {}})) - 2
+    if not dropped and overhead + content_size <= _MAX_RESPONSE_CHARS:
+        return response
+
+    response.update(truncated=True, topics_truncated=True, topics_dropped=len(source))
+    # Reserve space for the largest possible dropped count and row count.
+    overhead = len(json.dumps({**response, key: {}})) - 2
+    for topic in sorted(sizes, key=sizes.__getitem__, reverse=True):
+        if overhead + content_size <= _MAX_RESPONSE_CHARS:
+            break
+        content_size -= sizes[topic]
+        response["rows"] -= summaries.pop(topic)["count"]
+        dropped += 1
+    response["topics_dropped"] = dropped
     return response
 
 
@@ -583,7 +599,8 @@ async def nt_connect(
     and re-targeting a running client are refused with a structured
     error (``connected: false`` plus ``error``); call ``nt_disconnect``
     before connecting elsewhere. On timeout the response carries
-    ``connections`` diagnostics and a routing ``hint``.
+    ``connections`` diagnostics and a routing ``hint``. A timed-out
+    attempt is stopped automatically so you can retry another target.
     """
     try:
         manager.connect(
@@ -597,19 +614,26 @@ async def nt_connect(
     target = manager.target
     start = time.monotonic()
     deadline = start + timeout_seconds
-    while time.monotonic() < deadline:
+    while manager.target is target and time.monotonic() < deadline:
         if manager.is_connected():
             return {"connected": True, "status": "connected", "target": target}
-        await asyncio.sleep(_CONNECT_POLL_INTERVAL_SECONDS)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(_CONNECT_POLL_INTERVAL_SECONDS, remaining))
+    diagnostics = manager.connection_info()
+    if manager.target is target:
+        manager.disconnect()
+    address = f"team {team_number}" if team_number is not None else server_ip
     return {
         "connected": False,
         "status": "not connected",
         "target": target,
-        "connections": manager.connection_info()["connections"],
+        "connections": diagnostics["connections"],
         "elapsed_seconds": time.monotonic() - start,
         "hint": (
-            "check the target address/port, that the robot's NT4 server "
-            "(5810) is listening, and the host routing"
+            f"check that the NT4 server at {address}:{server_port} is "
+            "listening and verify host routing"
         ),
     }
 
@@ -692,6 +716,62 @@ async def nt_read_topics(
     return {"connected": True, "values": await manager.get_multiple(topics)}
 
 
+def _matches_value(value: Any, expected: Any) -> bool:
+    """Compare JSON values without treating booleans as numbers."""
+    if isinstance(value, bool) or isinstance(expected, bool):
+        return value is expected
+    if isinstance(value, list) and isinstance(expected, list):
+        return len(value) == len(expected) and all(
+            _matches_value(a, b) for a, b in zip(value, expected)
+        )
+    return value == expected
+
+
+@mcp.tool(
+    annotations={
+        "title": "Wait for a NetworkTables Value",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    }
+)
+async def nt_wait_for_value(
+    topic: TopicName,
+    timeout_seconds: Annotated[
+        float, Field(description="Maximum wait in seconds, greater than 0 and at most 60.")
+    ] = 10,
+    match_value: Annotated[
+        Any, Field(description="Require this JSON value; null accepts any valid value.")
+    ] = None,
+    wait_for_change: Annotated[
+        bool, Field(description="Require a newer timestamp than the initial snapshot.")
+    ] = False,
+) -> dict:
+    """Wait for one exact topic, optionally requiring both a match and a new update.
+
+    Timeout returns found=false with the last value and time_us (0 if absent).
+    Local NT microseconds are neither wall-clock nor FPGA time. An update
+    does not acknowledge command execution.
+    """
+    if not manager.is_connected():
+        return {"connected": False, "error": "NT server disconnected"}
+    if not isinstance(topic, str) or not topic.startswith("/") or len(topic) > 2048:
+        return {"connected": True, "error": "Expected one absolute topic name"}
+    if not 0 < timeout_seconds <= 60:
+        return {"connected": True, "error": "timeout_seconds must be in (0, 60]"}
+    result = await manager.wait_for_value(
+        topic,
+        timeout=timeout_seconds,
+        until=None if match_value is None else lambda value: _matches_value(value, match_value),
+        scoped=True,
+        wait_for_change=wait_for_change,
+    )
+    if not manager.is_connected():
+        return {"connected": False, "error": "NT server disconnected"}
+    return {"connected": True, "topic": topic, **result}
+
+
 @mcp.tool(
     annotations={
         "title": "Inspect NetworkTables Topic",
@@ -704,6 +784,8 @@ async def nt_read_topics(
 async def nt_get_topic_info(topic: TopicName) -> dict:
     """Return a topic's name, NT type and properties, or null if unknown.
 
+    NT4 announces topics after the first published value. Until then
+    an uninitialized publisher looks absent.
     Returns ``{"connected": bool, "info": {...} | null}``.
     ``nt_read_topics`` returns current values.
     """
@@ -742,6 +824,8 @@ def nt_write_topics(
     Response:
     ``{"connected": bool, "results": {topic: bool}, "warnings": {topic: str | null}}``.
     Writes are not atomic; partial success is reported per topic.
+    NT4 deduplicates identical consecutive writes. Vary repeated triggers
+    to produce change events. An update or timestamp does not confirm execution.
     ``nt_get_topic_info`` exposes the existing NT type for mismatch checks.
     """
     if not manager.is_connected():
@@ -770,6 +854,8 @@ async def nt_list_topics(
 ) -> dict:
     """Return topic names, filtered by prefix, regex, and/or wildcard.
 
+    NT4 announces topics after the first published value. Until then
+    an uninitialized publisher looks absent.
     Response: ``{"connected": bool, "topics": [...]}``.
     """
     if not manager.is_connected():

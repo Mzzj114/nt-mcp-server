@@ -61,17 +61,18 @@ Verify the connection with `opencode mcp list`.
 
 ## Tools
 
-The server exposes 20 tools (17 live + 3 offline). Every live response includes a `connected` flag. Reads and writes have separate tools; four `nt_debug_*` tools talk to a robot-side agent instead of to topics (see [Live debug channel](#live-debug-channel)).
+The server exposes 21 tools (18 live + 3 offline). Every live response includes a `connected` flag. Reads and writes have separate tools; four `nt_debug_*` tools talk to a robot-side agent instead of to topics (see [Live debug channel](#live-debug-channel)).
 
 ### Live tools
 
 | Tool                    | Description                                                                                                                                                                                                                                                               |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `nt_connect`            | Start the NT4 client and wait for a connection. Defaults to `127.0.0.1:5810`; choose `team_number` or `server_ip`/`server_port`. Conflicting targets and re-targeting a running client are refused; disconnect first. Returns the resolved target or timeout diagnostics. |
+| `nt_connect`            | Connect to `127.0.0.1:5810`, `team_number` or `server_ip`/`server_port`. Disconnect before switching live targets. A timeout returns diagnostics and stops the failed attempt, so you can retry another target immediately. |
 | `nt_disconnect`         | Stop the client, tear down persistent subscriptions and request active recordings to close.                                                                                                                                                                               |
 | `nt_connection_info`    | Return connection state, remote peers, resolved target and package version.                                                                                                                                                                                               |
 | `nt_read_topics`        | Read one or more exact `topics`. Returns `{connected, values: {topic: value}}`; unknown topics have null values.                                                                                                                                                          |
-| `nt_get_topic_info`     | Return one topic's name, NT type and properties, or null if unknown.                                                                                                                                                                                                      |
+| `nt_wait_for_value`     | Wait for one exact `topic` for `timeout_seconds` (default 10, range `(0, 60]`). Set `match_value` for equality and/or `wait_for_change=True` to require a newer update. |
+| `nt_get_topic_info`     | Return one topic's name, NT type and properties, or null if unknown. Like `nt_list_topics`, discovery needs a first published value; an uninitialized publisher can look absent. |
 | `nt_write_topics`       | Publish an `updates` map, including a single-entry map. Returns per-topic `results` and `warnings`. `strict_type_check=True` refuses known type mismatches. Writes are not atomic.                                                                                        |
 | `nt_list_topics`        | Discover live topic names with optional `prefix`, `regex` and `wildcard` filters.                                                                                                                                                                                         |
 | `nt_sample`             | Observe selected updates for `duration` seconds (up to 60). Defaults to `output="summary"`; `output="samples"` returns timestamp/value rows. Returns `samples` keyed by topic, `rows`, `total_rows` and `truncated`.                                                      |
@@ -200,6 +201,11 @@ nt_query_recording(
 )
 ```
 
+Topic budgets are shared round-robin, preserving order within each topic.
+Summaries use the retained rows before applying the character ceiling. If
+whole summaries must be omitted, `topics_truncated: true` and `topics_dropped`
+report the reduction. `rows` counts only events represented in the response.
+
 Inline sampling and offline queries are bounded by per-topic `limit`, total `max_rows` (default 5000, maximum 5000) and a 60,000-character ceiling. Summary statistics describe retained rows and include `std`, `span_seconds`, `effective_hz` and `max_gap_seconds`; `rows` / `total_rows` / `truncated` report reduction explicitly. For offline `samples`/`summary`, `total_rows` counts matching events before limits and decimation; `windows` counts pre-clip windows and `table` counts pre-clip grid rows. `table` mode reads every source sample in the window (per-topic `limit` does not cap its source data) and trims `columns` with `columns_truncated` if long topic names would exceed the character ceiling. Live `total_rows` counts events after sampling/change filters and before output clipping.
 
 `time_basis="event"` (default) filters on NT last-change timestamps, which are not wall-clock time. `time_basis="capture"` filters on the recorder's `capture_time` and accepts ISO-8601 or `+12.5s` bounds relative to capture start; legacy recordings without capture metadata are refused. Every query echoes the resolved `window`, including the data bounds and capture timestamps. `output="windows"` splits a topic's activity when the quiet gap exceeds `window_gap_seconds`; `output="table"` resamples on `table_interval_seconds` and only reuses a topic value within `table_max_gap_seconds`.
@@ -232,6 +238,16 @@ python -m robotpy sim
 ```
 
 Then use `nt_connect` with its defaults to connect to `127.0.0.1:5810`.
+
+For example, `nt_wait_for_value(topic="/limelight/tv", match_value=1, wait_for_change=True)`
+waits for a new matching update. Check `found`: a timeout still reports the last
+observed `value`, `topic`, `time_us` and `elapsed_seconds`. With no observation,
+`value` is null and `time_us` is zero. Timestamps use the client's local NT clock
+in microseconds, independent of wall-clock and robot FPGA time.
+
+NT4 deduplicates consecutive identical writes. For repeated triggers, vary the
+value so subscribers see a change. An update or timestamp alone does not
+acknowledge command execution.
 
 For a real robot, connect the development machine to the robot network and call `nt_connect` with `team_number`. If the agent also needs Internet access, use separate network adapters—for example, Wi-Fi for Internet and Ethernet or a USB network adapter for the robot—and configure routing if needed.
 

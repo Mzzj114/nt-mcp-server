@@ -52,13 +52,14 @@ async def test_all_tools_publish_safety_annotations() -> None:
     """Every registered tool exposes complete MCP safety annotations."""
     tools = await nt_mcp_server.mcp.list_tools()
 
-    assert len(tools) == 20
+    assert len(tools) == 21
     by_name = {tool.name: tool for tool in tools}
     assert set(by_name) == {
         "nt_connect",
         "nt_disconnect",
         "nt_connection_info",
         "nt_read_topics",
+        "nt_wait_for_value",
         "nt_get_topic_info",
         "nt_write_topics",
         "nt_list_topics",
@@ -91,6 +92,8 @@ async def test_all_tools_publish_safety_annotations() -> None:
 
     assert by_name["nt_read_topics"].annotations.readOnlyHint is True
     assert by_name["nt_read_topics"].annotations.openWorldHint is True
+    wait = by_name["nt_wait_for_value"].annotations
+    assert wait.readOnlyHint and wait.openWorldHint and not wait.destructiveHint
     assert by_name["nt_write_topics"].annotations.readOnlyHint is False
     assert by_name["nt_write_topics"].annotations.destructiveHint is True
     assert by_name["nt_query_recording"].annotations.readOnlyHint is True
@@ -470,6 +473,38 @@ async def test_nt_recording_writes_file_receipt(mcp_synced: None, tmp_path) -> N
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("output", ["summary", "samples"])
+async def test_nt_sample_shares_budget_with_quiet_topic(mcp_synced: None, output) -> None:
+    noisy = "/Budget/a"
+    quiet = "/Budget/z"
+    nt_mcp_server.nt_write_topics({noisy: "initial", quiet: 42.0})
+
+    async def churn() -> None:
+        for i in range(20):
+            nt_mcp_server.nt_write_topics({noisy: str(i) + "x" * 12_000})
+            await asyncio.sleep(0.05)
+
+    task = asyncio.create_task(churn())
+    try:
+        result = await nt_mcp_server.nt_sample(
+            topics=[noisy, quiet], duration=1.1, output=output, max_rows=8
+        )
+    finally:
+        await task
+    assert result["total_rows"] > 8
+    assert result["truncated"] is True
+    assert len(json.dumps(result)) <= 60_000
+    samples = result["samples"]
+    if output == "summary":
+        assert result["rows"] == 8
+        assert samples[quiet]["count"] == 1
+        assert samples[noisy]["count"] == 7
+    else:
+        assert samples[quiet][0]["value"] == 42.0
+        assert 1 < result["rows"] == len(samples[noisy]) + 1 < 8
+
+
+@pytest.mark.anyio
 async def test_nt_sample_summary_mode_reports_rows(mcp_synced: None) -> None:
     """output='summary' returns per-topic stats plus rows/truncated."""
     response = await nt_mcp_server.nt_sample(
@@ -651,6 +686,101 @@ async def test_nt_set_strict_type_check(mcp_synced: None) -> None:
 
 
 @pytest.mark.anyio
+async def test_wait_for_value_matches_and_times_out(mcp_synced):
+    wait = nt_mcp_server.nt_wait_for_value
+    topic = "/SmartDashboard/test_arr"
+    result = await wait(topic, match_value=[1, 2, 3])
+    assert result["connected"] and result["found"] and result["time_us"] > 0
+    assert result["topic"] == topic and result["value"] == [1, 2, 3]
+    for options in ({"match_value": [4]}, {"wait_for_change": True, "match_value": [1, 2, 3]}):
+        timeout = await wait(topic, timeout_seconds=0.05, **options)
+        assert not timeout["found"] and timeout["value"] == [1, 2, 3]
+        assert timeout["time_us"] == result["time_us"]
+
+
+@pytest.mark.anyio
+async def test_wait_for_value_fresh_match(mcp_synced, nt_server):
+    topic = "/Wait/transition"
+    entry = nt_server.getEntry(topic)
+    entry.setInteger(1)
+    wait = nt_mcp_server.nt_wait_for_value
+    assert (await wait(topic, timeout_seconds=1))["found"]
+
+    async def publish():
+        await asyncio.sleep(0.1)
+        entry.setInteger(2)
+        await asyncio.sleep(0.2)
+        entry.setInteger(1)
+
+    result, _ = await asyncio.gather(
+        wait(topic, timeout_seconds=2, match_value=1, wait_for_change=True), publish()
+    )
+    assert result["found"] and result["value"] == 1
+    assert result["elapsed_seconds"] >= 0.25
+
+
+@pytest.mark.anyio
+async def test_wait_for_change_on_unread_topics(mcp_synced, nt_server):
+    wait = nt_mcp_server.nt_wait_for_value
+    retained = await wait("/SmartDashboard/test_str", timeout_seconds=0.25, wait_for_change=True)
+    assert not retained["found"] and retained["value"] == "hi"
+
+    async def publish():
+        await asyncio.sleep(0.1)
+        nt_server.getEntry("/Wait/new").setBoolean(True)
+
+    fresh, _ = await asyncio.gather(
+        wait("/Wait/new", timeout_seconds=2, wait_for_change=True), publish()
+    )
+    assert fresh["found"] and fresh["value"] is True
+    numeric = await wait("/Wait/new", timeout_seconds=0.2, match_value=1)
+    assert not numeric["found"] and numeric["value"] is True
+
+
+@pytest.mark.anyio
+async def test_wait_for_change_ignores_in_flight_pre_call_value(mcp_synced, nt_server):
+    topic = "/Wait/inflight"
+    entry = nt_server.getEntry(topic)
+    entry.setInteger(1)
+    assert (await nt_mcp_server.nt_read_topics([topic]))["values"][topic] == 1
+    entry.setInteger(2)
+    result = await nt_mcp_server.nt_wait_for_value(
+        topic, timeout_seconds=0.3, wait_for_change=True
+    )
+    assert result["value"] == 2
+    assert not result["found"]
+
+
+@pytest.mark.anyio
+async def test_wait_for_value_rejects_update_after_deadline(mcp_synced):
+    topic = "/Wait/late"
+
+    def late_publish():
+        # Simulate a busy event loop that resumes after the wait expires.
+        time.sleep(0.05)
+        nt_mcp_server.nt_write_topics({topic: 1})
+
+    asyncio.get_running_loop().call_soon(late_publish)
+    result = await nt_mcp_server.nt_wait_for_value(topic, timeout_seconds=0.02)
+    assert not result["found"]
+
+
+@pytest.mark.anyio
+async def test_wait_for_value_bounds_and_disconnect(mcp_synced):
+    wait = nt_mcp_server.nt_wait_for_value
+    for seconds in (0, -1, 61, float("nan")):
+        invalid = await wait("/Wait/unknown", timeout_seconds=seconds)
+        assert invalid["connected"] and "error" in invalid
+    unknown = await wait("/Wait/unknown", timeout_seconds=0.05, wait_for_change=True)
+    assert not unknown["found"] and unknown["value"] is None
+    assert unknown["elapsed_seconds"] < 0.5
+    nt_mcp_server.nt_disconnect()
+    disconnected = await wait("/Wait/unknown")
+    assert not disconnected["connected"] and "error" in disconnected
+    assert (await nt_mcp_server.nt_connect())["connected"]
+
+
+@pytest.mark.anyio
 async def test_nt_disconnect_returns_status_and_reconnects(mcp_synced: None) -> None:
     """Given a live client, nt_disconnect stops it; nt_connect restores it."""
     assert nt_mcp_server.nt_disconnect() == {
@@ -772,13 +902,59 @@ async def test_nt_connect_timeout_reports_diagnostics(mcp_synced: None) -> None:
     }
     assert isinstance(response["connections"], list)
     assert isinstance(response["elapsed_seconds"], float)
-    assert "hint" in response
+    assert nt_mcp_server.nt_connection_info()["target"] is None
+    assert not nt_mcp_server.manager.is_connected()
+    assert "127.0.0.1:5811" in response["hint"]
+    assert "5810" not in response["hint"]
 
-    # The timed-out client is still running against 5811; disconnect
-    # before restoring the fixture target.
-    nt_mcp_server.nt_disconnect()
+    team = await nt_mcp_server.nt_connect(
+        team_number=9999, server_port=5811, timeout_seconds=0.1
+    )
+    assert "9999" in team["hint"] and "5811" in team["hint"]
+    assert nt_mcp_server.nt_connection_info()["target"] is None
     status = await nt_mcp_server.nt_connect(server_ip="127.0.0.1", server_port=PORT)
     assert status["connected"] is True
+
+
+@pytest.mark.anyio
+async def test_nt_connect_deadline_cleans_up_late_connection(mcp_synced):
+    nt_mcp_server.nt_disconnect()
+    # The native NT thread can finish connecting while the event loop is busy.
+    asyncio.get_running_loop().call_soon(time.sleep, 0.4)
+    result = await nt_mcp_server.nt_connect(timeout_seconds=0.01)
+    assert not result["connected"]
+    assert nt_mcp_server.nt_connection_info()["target"] is None
+    assert (await nt_mcp_server.nt_connect())["connected"]
+
+
+@pytest.mark.anyio
+async def test_cold_store_waits_for_later_announcement(mcp_synced, nt_server):
+    nt_mcp_server.nt_disconnect()
+    assert (await nt_mcp_server.nt_connect())["connected"]
+    first = "/SmartDashboard/test_str"
+    assert (await nt_mcp_server.nt_get_topic_info(first))["info"]
+    second = "/Cold/later"
+    nt_server.getEntry(second).setString("second")
+    result = nt_mcp_server.nt_write_topics({second: False}, strict_type_check=True)
+    assert not result["results"][second] and result["warnings"][second]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("first_call", ["info", "strict_write"])
+async def test_cold_topic_store(mcp_synced, nt_server, first_call):
+    nt_mcp_server.nt_disconnect()
+    topic = f"/Cold/{first_call}"
+    nt_server.getEntry(topic).setString("initial")
+    assert (await nt_mcp_server.nt_connect())["connected"]
+    if first_call == "info":
+        info = (await nt_mcp_server.nt_get_topic_info(topic))["info"]
+        assert info["type_str"] == "string"
+        assert "properties" in info
+    else:
+        wrong = nt_mcp_server.nt_write_topics({topic: False}, strict_type_check=True)
+        assert not wrong["results"][topic] and wrong["warnings"][topic]
+        right = nt_mcp_server.nt_write_topics({topic: "ok"}, strict_type_check=True)
+        assert right["results"][topic]
 
 
 @pytest.mark.anyio
@@ -1482,7 +1658,7 @@ def test_recording_query_budgets_apply_to_both_outputs(tmp_path, output) -> None
         assert result["topics"]["/test/a"]["mean"] == 0.5
     else:
         assert len(result["topics"]["/test/a"]) == 2
-    # Large string last_values are subject to the character ceiling as well.
+    # An oversized intermediate value only consumes space in raw output.
     events[0]["value"] = "x" * 70_000
     recording.write_text(
         "\n".join(json.dumps(event) for event in events), encoding="utf-8"
@@ -1491,8 +1667,8 @@ def test_recording_query_budgets_apply_to_both_outputs(tmp_path, output) -> None
         topics=["/test/a"], output_dir=str(tmp_path), output=output
     )
     assert len(json.dumps(result)) <= 60_000
-    assert result["rows"] == 3
-    assert result["truncated"] is True
+    assert result["rows"] == (4 if output == "summary" else 3)
+    assert result["truncated"] is (output == "samples")
 
 
 @pytest.mark.anyio

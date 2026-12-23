@@ -37,7 +37,7 @@ Offline analysis needs a recording. Two ways to produce one, both writing the sa
 - `nt-recorder` CLI — a standalone process that records until stopped; best for long captures, background recording, or capturing before the agent connects. See `references/recording.md` for flags, detached startup on Windows, and shutdown.
 - `nt_start_recording` / `nt_stop_recording` — start immediately, perform the test, then stop to close the file and receive a compact receipt (`recording_id`, `path`, timing, `rows`, `topic_count`, ...) with no sample values. Discover topics with `nt_get_recording_info` and query values with `nt_query_recording` after stopping. Also covered in `references/recording.md`.
 
-For a brief inline observation, `nt_sample` returns summary statistics by default, or bounded raw rows with `output="samples"`. The server exposes 20 tools; single and batch access both use `nt_read_topics` / `nt_write_topics`.
+For a brief inline observation, `nt_sample` returns summary statistics by default, or bounded raw rows with `output="samples"`. Use `nt_wait_for_value` for a single topic condition with an optional `match_value` or `wait_for_change=True`. The server exposes 21 tools; single and batch access both use `nt_read_topics` / `nt_write_topics`.
 
 Before drawing conclusions from any recording, read `references/analysis-gotchas.md` — the disabled-window, sampling-aliasing, and truncation traps are documented there and have caused real misdiagnoses.
 
