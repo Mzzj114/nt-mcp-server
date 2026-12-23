@@ -88,13 +88,9 @@ For current values, use `nt_read_topics`. For a single condition, use `nt_wait_f
 
 ### Live debug channel
 
-Four tools drive a small agent on the robot. The agent is one file, `debug_agent.py`, vendored into the robot project root and deployed like any other source file:
+Four tools drive a small agent on the robot. The agent is a single standalone file, [`debug_agent.py`](https://github.com/Mzzj114/nt-mcp-server/blob/main/nt_mcp_server/debug_agent.py), that you copy into your robot project root next to `robot.py` and deploy like any other source file.
 
-```powershell
-uv run nt-debug-install --project <robot project>
-```
-
-Commit the generated file and wire it in `robot.py`. `periodic()` is what services requests — without it the agent never answers, `nt_debug_status` reports `agent_not_installed` and every tool times out. The installer prints these lines and where they go:
+Wire it into `robot.py` (`periodic()` is what services requests — without it the agent never answers, `nt_debug_status` reports `agent_not_installed` and every tool times out):
 
 ```python
 from debug_agent import DebugAgent
@@ -108,11 +104,11 @@ self.debug.periodic()
 
 **Test-only, off by default in competition builds.** This channel executes arbitrary Python on the robot. Do not enable it on a competition robot: construct `DebugAgent(self, enabled=False)` there, which installs no guards, publishes no `/Debug/*` topics and makes `periodic()` return immediately. `swallow=False` makes the runtime guard record and re-raise an exception instead of swallowing it. Configure a token for any non-competition use: pass it to `DebugAgent(self, token=...)` and set the same `NT_DEBUG_TOKEN` in the MCP server's environment before it starts. The token is the only access control, and only `nt_debug_status` is exempt.
 
-Deploy normally (`python -m robotpy deploy`). `nt-debug-install --check` exits non-zero when the project copy drifts from the shipped agent.
+Deploy normally (`python -m robotpy deploy`).
 
 The debug loop is four steps:
 
-1. **Deploy.** Vendor the agent, wire it into `robot.py`, and deploy. The agent answers on `/Debug/*`, reports the request it is handling on `/Debug/ActiveRequest`, and advances `/Debug/Beat` every loop.
+1. **Deploy.** Copy [`debug_agent.py`](https://github.com/Mzzj114/nt-mcp-server/blob/main/nt_mcp_server/debug_agent.py) into your robot project, wire it into `robot.py`, and deploy. The agent answers on `/Debug/*`, reports the request it is handling on `/Debug/ActiveRequest`, and advances `/Debug/Beat` every loop.
 2. **Observe.** `nt_debug_status` confirms the agent is present, reports the robot class/module and loop count, and says whether the other debug tools need a token.
 3. **Verify.** `nt_debug_run(code="robot.driver.value")` executes code and returns a structured result; `nt_debug_logs` shows exceptions the runtime guard swallowed in robot code. `nt_debug_inspect` confirms an object or method before you call it. `nt_debug_run` replaces writing a command to `/Debug/Cmd` by hand: you get the result, output and exception in one response instead of adding a one-shot command topic to the robot.
 4. **Edit, redeploy.** The channel changes nothing on disk, so make the permanent edit on the laptop and deploy normally. Restarting the process resets every in-memory effect.
