@@ -471,6 +471,32 @@ def test_byte_limit_keeps_exact_complete_line(tmp_path, monkeypatch):
         assert recorder.stop_reason == "max_bytes"
 
 
+@pytest.mark.parametrize("reader", [
+    nt_recorder.get_history, nt_recorder.get_windows,
+    nt_recorder.subscribe_offline, nt_recorder.build_table,
+])
+@pytest.mark.parametrize("basis", [None, "capture", "event"])
+def test_reader_uses_capture_default_and_window_clock(tmp_path, reader, basis):
+    args = dict(recording_id=_write_capture_recording(tmp_path), output_dir=str(tmp_path))
+    if basis:
+        start = 5000 if basis == "event" else 1000
+        args["window"] = nt_recorder.describe_window(
+            **args, time_basis=basis, start=start, end=start + 2
+        )
+    if reader != nt_recorder.build_table:
+        args["return_meta"] = True
+    if reader == nt_recorder.get_history:
+        args["topic"] = "/x"
+    else:
+        args["topics"] = ["/x"]
+    result = reader(**args)
+    assert result["window"]["basis"] == (basis or "capture")
+    if reader == nt_recorder.build_table:
+        assert result["table"][0]["values"]["/x"] == 1
+    else:
+        assert result["rows"] > 0
+
+
 def test_snapshot_activity_and_replay(tmp_path):
     name = _write_capture_recording(tmp_path)
     path = tmp_path / name

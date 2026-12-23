@@ -490,6 +490,18 @@ def _default_basis(path: str | None) -> str:
     return "event"
 
 
+def _reader_basis(path: str | None, basis: str | None, window: dict | None) -> str:
+    """Keep supplied bounds and sample timestamps in the same clock domain."""
+    if window is not None and "basis" in window:
+        if basis is not None and basis != window["basis"]:
+            raise ValueError("time_basis conflicts with the supplied window")
+        basis = window["basis"]
+    if basis is None:
+        return _default_basis(path)
+    _validate_time_basis(basis)
+    return basis
+
+
 def _sample(event: dict, timestamp: float) -> dict:
     sample = {"time": timestamp, "value": event.get("value")}
     if event.get("immediate"):
@@ -721,7 +733,7 @@ def get_history(
     sample_interval: float | None = None,
     format: str = "samples",
     return_meta: bool = False,
-    time_basis: str = "event",
+    time_basis: str | None = None,
     window: dict[str, Any] | None = None,
 ) -> list[dict] | dict:
     """Return the event history for one topic.
@@ -733,7 +745,7 @@ def get_history(
     the retained samples, and
     ``format="summary"`` returns min/max/mean/last.
 
-    ``time_basis="event"`` (default) filters on NT last-change timestamps.
+    Defaults to the window clock or capture when available, otherwise event.
     ``time_basis="capture"`` uses each event's wall-clock ``capture_time``
     and accepts ISO-8601 or ``+seconds`` bounds relative to capture start;
     legacy recordings without capture timestamps are refused.
@@ -753,6 +765,7 @@ def get_history(
     ``total_rows > rows``.
     """
     path = _resolve_recording(recording_id, output_dir)
+    time_basis = _reader_basis(path, time_basis, window)
     if path is None:
         if not return_meta:
             return []
@@ -960,7 +973,7 @@ def get_windows(
     regex: str | None = None,
     wildcard: str | None = None,
     gap_seconds: float = 1.0,
-    time_basis: str = "event",
+    time_basis: str | None = None,
     return_meta: bool = False,
     window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -983,6 +996,7 @@ def get_windows(
     if selector.empty:
         raise ValueError("at least one topic selector is required")
     path = _resolve_recording(recording_id, output_dir)
+    time_basis = _reader_basis(path, time_basis, window)
     if path is None:
         if not return_meta:
             return {}
@@ -1084,7 +1098,7 @@ def build_table(
     interval_seconds: float = 0.1,
     max_gap_seconds: float = 1.0,
     max_rows: int = 5000,
-    time_basis: str = "event",
+    time_basis: str | None = None,
     window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resample selected topics onto one common time grid.
@@ -1112,6 +1126,7 @@ def build_table(
     if selector.empty:
         raise ValueError("at least one topic selector is required")
     path = _resolve_recording(recording_id, output_dir)
+    time_basis = _reader_basis(path, time_basis, window)
     if path is None:
         return _empty_table_result(
             interval_seconds,
@@ -1219,7 +1234,7 @@ def subscribe_offline(
     topics: list[str] | None = None,
     regex: str | None = None,
     wildcard: str | None = None,
-    time_basis: str = "event",
+    time_basis: str | None = None,
     window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return events matching topic selectors.
@@ -1234,7 +1249,7 @@ def subscribe_offline(
     ``format="summary"`` behave like live ``nt_subscribe``. Missing file
     returns ``{}``. Malformed lines are skipped with a warning to stderr.
 
-    ``time_basis="event"`` (default) filters on NT last-change timestamps.
+    Defaults to the window clock or capture when available, otherwise event.
     ``time_basis="capture"`` uses each event's wall-clock ``capture_time``
     and accepts ISO-8601 or ``+seconds`` bounds relative to capture start;
     legacy recordings without capture timestamps are refused.
@@ -1256,6 +1271,7 @@ def subscribe_offline(
     if selector.empty:
         raise ValueError("at least one topic selector is required")
     path = _resolve_recording(recording_id, output_dir)
+    time_basis = _reader_basis(path, time_basis, window)
     if path is None:
         if not return_meta:
             return {}
