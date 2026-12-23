@@ -244,10 +244,10 @@ LastSeconds = Annotated[
     ),
 ]
 TimeBasis = Annotated[
-    Literal["event", "capture"],
+    Literal["event", "capture"] | None,
     Field(
         description=(
-            "Clock used for start/end/last_seconds. 'event' (default) uses NT "
+            "Defaults to capture when available, otherwise event. 'event' uses NT "
             "last-change timestamps, which are not wall-clock time. 'capture' "
             "uses the recorder's wall-clock per-event capture_time and accepts "
             "ISO-8601 or '+seconds' bounds; legacy recordings without capture "
@@ -1310,6 +1310,7 @@ def nt_get_recording_info(
             description="Add per-topic timing for returned topics: first_time, last_time, span_seconds, mean_interval_seconds, effective_hz, max_gap_seconds and last_change_age_seconds (relative to the recording's latest event). Defaults to False."
         ),
     ] = False,
+    time_basis: TimeBasis = None,
 ) -> dict:
     """Return metadata and a bounded, filterable topic list for a recording.
 
@@ -1337,6 +1338,7 @@ def nt_get_recording_info(
             wildcard,
             topic_limit,
             include_activity,
+            time_basis,
         )
     except ValueError as exc:
         return {"error": str(exc)}
@@ -1374,7 +1376,7 @@ def nt_query_recording(
     topics: SelectedTopics = None,
     regex: RegexFilter = None,
     wildcard: WildcardFilter = None,
-    time_basis: TimeBasis = "event",
+    time_basis: TimeBasis = None,
     window_gap_seconds: WindowGap = 1.0,
     table_interval_seconds: TableInterval = 0.1,
     table_max_gap_seconds: TableMaxGap = 1.0,
@@ -1385,7 +1387,7 @@ def nt_query_recording(
     kinds are ANDed. ``regex`` and ``wildcard`` match full topic names.
 
     ``last_seconds`` selects the most recent N seconds in ``time_basis``.
-    ``time_basis="event"`` (default) uses NT last-change timestamps;
+    Defaults to capture when available. ``time_basis="event"`` uses NT last-change timestamps;
     ``time_basis="capture"`` uses the recorder's wall-clock per-event
     ``capture_time`` and accepts ISO-8601 or ``+seconds`` bounds relative
     to capture start. Legacy recordings without capture metadata are
@@ -1469,6 +1471,7 @@ def nt_query_recording(
             last_seconds=last_seconds,
             time_basis=time_basis,
         )
+        time_basis = window["basis"]
     except ValueError as exc:
         return {
             "recording_id": recording_id,

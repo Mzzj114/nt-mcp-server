@@ -123,7 +123,7 @@ async def test_reader_get_history(manager: NTManager, tmp_path) -> None:
     assert isinstance(history, list)
     assert len(history) >= 1
     for entry in history:
-        assert sorted(entry) == ["time", "value"]
+        assert sorted(entry) == ["immediate", "time", "value"]
         assert isinstance(entry["time"], float)
     assert any(entry["value"] == 42.0 for entry in history)
 
@@ -230,7 +230,7 @@ async def test_reader_subscribe_offline(
     for name in FIXTURE_NAMES:
         assert name in result, f"missing topic {name}"
         for entry in result[name]:
-            assert sorted(entry) == ["time", "value"]
+            assert sorted(entry) == ["immediate", "time", "value"]
             assert isinstance(entry["time"], float)
     assert (
         nt_recorder.subscribe_offline(
@@ -447,6 +447,29 @@ def test_reader_windows_return_meta_reports_pre_limit_total(tmp_path) -> None:
     assert result["truncated"] is True
     assert all(len(windows) == 1 for windows in result["topics"].values())
     assert result["window"]["basis"] == "event"
+
+
+def test_snapshot_activity_and_replay(tmp_path):
+    name = _write_capture_recording(tmp_path)
+    path = tmp_path / name
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    events[0]["immediate"] = True
+    events.append(dict(events[0], topic="/old", value=None))
+    path.write_text("\n".join(map(json.dumps, events)))
+    info = nt_recorder.get_recording_info(name, str(tmp_path), include_activity=True)
+    assert info["time_basis"] == "capture"
+    assert info["activity"]["/old"] == {"count": 0}
+    assert info["activity"]["/x"]["span_seconds"] == 3
+    assert info["event_span_seconds"] == 4
+    samples = nt_recorder.get_history("/old", recording_id=name, output_dir=str(tmp_path))
+    assert samples[0]["immediate"] and samples[0]["value"] is None
+    path.with_suffix(".meta.json").unlink()
+    path.write_text('{"time": 42, "topic": "/old", "value": null}')
+    info = nt_recorder.get_recording_info(name, str(tmp_path), include_activity=True)
+    assert info["time_basis"] == "event"
+    assert nt_recorder.get_history("/old", recording_id=name, output_dir=str(tmp_path)) == [
+        {"time": 42, "value": None}
+    ]
 
 
 def _write_capture_recording(tmp_path) -> str:
@@ -734,6 +757,39 @@ def test_reader_event_basis_rejects_string_bounds(tmp_path) -> None:
 
 
 @pytest.mark.anyio
+async def test_struct_snapshot_and_live_update(manager, nt_server, tmp_path):
+    name = "/Recorder/Point"
+    nt_server.addSchema("struct:RecordedPoint", "structschema", "int16 x")
+    publisher = nt_server.getRawTopic(name).publish("struct:RecordedPoint")
+    publisher.set(b"\x01\x00")
+    nt_server.flush()
+
+    async def ready():
+        return await manager.get(name) == {"x": 1}
+
+    assert await wait_until(ready)
+    recorder = nt_recorder.Recorder(manager, str(tmp_path), [name], max_capture_rows=2)
+    task = asyncio.create_task(recorder.run())
+    try:
+        async def has_snapshot():
+            return recorder.rows == 1
+
+        assert await wait_until(has_snapshot)
+        publisher.set(b"\x02\x00")
+        nt_server.flush()
+        await asyncio.wait_for(task, 3)
+    finally:
+        recorder.stop_event.set()
+        publisher.close()
+        await asyncio.gather(task, return_exceptions=True)
+    rows = nt_recorder.get_history(name, output_dir=str(tmp_path))
+    assert [row["value"] for row in rows] == [{"x": 1}, {"x": 2}]
+    assert rows[0]["immediate"] and "immediate" not in rows[1]
+    info = nt_recorder.get_recording_info(output_dir=str(tmp_path), include_activity=True)
+    assert info["activity"][name]["count"] == 1
+
+
+@pytest.mark.anyio
 async def test_recorder_writes_capture_time(manager: NTManager, tmp_path) -> None:
     """New recordings include a positive wall-clock capture_time per event."""
     recorder = nt_recorder.Recorder(
@@ -744,6 +800,7 @@ async def test_recorder_writes_capture_time(manager: NTManager, tmp_path) -> Non
         event = json.loads(next(line for line in file if line.strip()))
     assert isinstance(event["capture_time"], float)
     assert event["capture_time"] > 0
+    assert event["immediate"] is True
 
 
 @pytest.mark.anyio

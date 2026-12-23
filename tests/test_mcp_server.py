@@ -1117,7 +1117,7 @@ async def test_nt_query_single_topic_returns_events(mcp_synced: None, tmp_path) 
     assert isinstance(samples, list)
     assert len(samples) == result["rows"]
     for entry in samples:
-        assert sorted(entry) == ["time", "value"]
+        assert sorted(entry) == ["immediate", "time", "value"]
         assert isinstance(entry["time"], float)
     assert any(entry["value"] == 42.0 for entry in samples)
     json.dumps(result)
@@ -1301,6 +1301,17 @@ def _write_capture_recording(tmp_path) -> str:
         encoding="utf-8",
     )
     return recording.name
+
+
+@pytest.mark.parametrize("output", ["samples", "summary", "windows", "table"])
+def test_recording_default_clock(tmp_path, output):
+    args = dict(recording_id=_write_capture_recording(tmp_path), output_dir=str(tmp_path))
+    result = nt_mcp_server.nt_query_recording(**args, topics=["/x"], output=output)
+    assert result["window"]["basis"] == "capture"
+    info = nt_mcp_server.nt_get_recording_info(**args, include_activity=True)
+    assert info["activity"]["/x"]["first_time"] == 1000
+    info = nt_mcp_server.nt_get_recording_info(**args, include_activity=True, time_basis="event")
+    assert info["activity"]["/x"]["first_time"] == 5000
 
 
 def test_nt_query_recording_capture_time_basis(tmp_path) -> None:
@@ -1490,7 +1501,7 @@ async def test_nt_query_recording_returns_dict(mcp_synced: None, tmp_path) -> No
     for name in FIXTURE_NAMES:
         assert name in topics, f"missing topic {name}"
         for entry in topics[name]:
-            assert sorted(entry) == ["time", "value"]
+            assert sorted(entry) == ["immediate", "time", "value"]
             assert isinstance(entry["time"], float)
     empty = nt_mcp_server.nt_query_recording(
         ["/does/not/exist/"], output_dir=str(tmp_path)

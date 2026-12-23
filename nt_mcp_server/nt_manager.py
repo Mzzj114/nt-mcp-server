@@ -634,10 +634,23 @@ class NTManager:
         Prefix and exact-topic lists are ORed internally; different selector
         kinds are ANDed. At least one selector kind is required.
         """
+        events = self.subscribe_events(prefixes, topics, regex, wildcard)
+        try:
+            async for topic, value, timestamp, _ in events:
+                yield topic, value, timestamp
+        finally:
+            await events.aclose()
+
+    async def subscribe_events(
+        self, prefixes=None, topics=None, regex=None, wildcard=None
+    ) -> AsyncIterator[tuple[str, Any, float, bool]]:
+        """Include initial snapshots for consumers that preserve provenance."""
         selector = TopicSelector(prefixes, topics, regex, wildcard)
         if selector.empty:
             raise ValueError("at least one topic selector is required")
         inst = self._instance()
+        started = ntcore._now()
+        seen = set()
         subscriber = ntcore.MultiSubscriber(
             inst, selector.subscription_prefixes, ntcore.PubSubOptions()
         )
@@ -654,10 +667,18 @@ class NTManager:
                         topic = data.topic.getName()
                         if not selector.matches(topic):
                             continue
+                        # Cold subscriptions receive the server's retained value
+                        # as a remote update, after local kImmediate delivery.
+                        timestamp = data.value.last_change()
+                        immediate = event.is_(ntcore.EventFlags.kImmediate) or (
+                            topic not in seen and 0 < timestamp < started
+                        )
+                        seen.add(topic)
                         yield (
                             topic,
                             self._normalize(topic, data.value.value()),
-                            data.value.last_change() / 1_000_000.0,
+                            timestamp / 1_000_000.0,
+                            immediate,
                         )
                 else:
                     await asyncio.sleep(0.02)
