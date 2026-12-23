@@ -13,7 +13,7 @@ import math
 import re
 from typing import Any, Iterable, Literal
 
-try:  # numpy is optional — normalize numpy values only when it is present
+try:  # numpy is optional; normalize numpy values only when installed.
     import numpy as np
 except ImportError:  # pragma: no cover - venv without numpy
     np = None  # type: ignore[assignment]
@@ -270,30 +270,17 @@ def enforce_max_chars(
     container_key: str,
     max_chars: int,
 ) -> dict[str, Any]:
-    """Trim a tool response's row container until it serializes <= ``max_chars``.
+    """Trim rows in ``response[container_key]`` so JSON output stays <= ``max_chars``.
 
-    ``response`` is a JSON-able envelope whose ``container_key`` field holds
-    either a flat list of rows or a dict of
-    topic -> list of rows (``nt_query_recording`` topics; ``nt_sample``
-    sample modes). Rows that do not fit the ceiling are dropped; non-list
-    values (summaries) are never touched, and a container with none is
-    returned unchanged.
+    Handles either a flat list or a ``{topic: list}`` dict, leaving non-list
+    entries untouched. Visits topics in sorted order and keeps each row whose
+    JSON length plus a 2-char separator margin fits the remaining budget; skips
+    oversized rows without stopping the scan. If topic keys alone exceed the
+    ceiling, drops whole topics from the end of sorted order until the empty
+    envelope fits.
 
-    Deterministic and linear: topic groups are visited in sorted name order
-    and rows in list order, each row is serialized exactly once to learn its
-    size (a row's ``value`` may be a large nested list/dict, so the cost is
-    never assumed constant), and a row is kept iff its serialized size plus
-    a 2-char separator allowance fits the remaining budget. A skipped row
-    does not stop the scan — a smaller later row can still fit. The 2-char
-    allowance over-charges the first row of each list, so the result is
-    guaranteed to serialize <= ``max_chars``. If the topic keys alone
-    overflow the ceiling, whole topics are dropped from the end of the
-    sorted order (alphabetically-last first) until the empty envelope fits.
-
-    Returns a new envelope; the input is not mutated. ``rows`` (when present)
-    is recomputed to the rows that actually remain, and ``truncated`` is
-    forced True whenever any row or topic was dropped. ``total_rows`` and
-    every other field pass through untouched.
+    Returns a new dict without mutating ``response``, updating ``rows`` (when
+    present) and setting ``truncated=True`` if anything was dropped.
     """
     container = response.get(container_key)
     if isinstance(container, list):
@@ -339,11 +326,8 @@ def enforce_max_chars(
 
     dropped_topics = 0
     if remaining < 0 and not flat:
-        # Topic keys alone overflow the ceiling: drop whole topics from the
-        # end of the sorted order. Dropping shrinks the overhead, so the
-        # freed cost INCREASES the remaining budget. The charged cost
-        # (entry + separator) is >= the actual saving, keeping the
-        # guarantee intact.
+        # Topic keys alone exceed the ceiling; drop topics from the end until
+        # the empty envelope fits.
         for topic, _ in reversed(groups):
             if remaining >= 0:
                 break

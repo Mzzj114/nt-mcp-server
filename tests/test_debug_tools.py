@@ -1,24 +1,11 @@
-﻿"""Client-level tests for :mod:`nt_mcp_server.nt_debug`.
+﻿"""Client and MCP tool tests for :mod:`nt_mcp_server.nt_debug`.
 
-Each test owns a real in-process NT4 server on ``127.0.0.1:5810`` (the
-loopback recipe from ``tests/test_nt_manager.py``), while the module-level
-``nt_mcp_server.manager`` connects as a genuine cross-instance client. A real
-:class:`~nt_mcp_server.debug_agent.DebugAgent` is installed on that server and
-serviced from a background task, so the wire protocol is exercised exactly as
-it is on a robot.
-
-The server is function-scoped on purpose: a module-scoped server keeps the
-previous agent's ``/Debug`` topics (and their last values) alive for the next
-test, which would make the agent-absent and stalled-loop cases impossible to
-set up. The fixture body otherwise matches ``tests/test_nt_manager.py``; this
-repo deliberately has no ``conftest.py``, so ``FakeRobot`` and the server
-fixture are duplicated here.
-
-These tests drive :class:`~nt_mcp_server.nt_debug.DebugClient` directly for the
-protocol cases, and the MCP tool wrappers (``nt_debug_*``) for the layer an
-agent actually calls. A client test must be able to pass independently of the
-tools; the tool tests assert the wrapper's validation and pass-through. Each
-call builds a fresh client over the module-level manager.
+Each test starts a function-scoped in-process NT4 server on ``127.0.0.1:5810``
+with a real :class:`~nt_mcp_server.debug_agent.DebugAgent` so previous
+``/Debug`` topics cannot leak into absent-agent or stalled-loop cases. Drives
+``DebugClient`` directly for protocol cases and ``nt_debug_*`` for MCP tool
+wrappers. No ``conftest.py`` by design; server and ``FakeRobot`` fixtures live
+here.
 """
 
 from __future__ import annotations
@@ -250,12 +237,8 @@ async def test_held_op_with_a_frozen_beat_is_still_running_not_stalled(
             agent.periodic()
             stop.wait(0.01)
 
-    # The loop is started only after *our* request has reached the agent's own
-    # server instance, so the first iteration consumes it and blocks before it
-    # can advance ``Beat``. That makes the frozen heartbeat deterministic.
-    # The manager's NT client republishes its locally retained ``Req`` value
-    # after connecting, so watching that topic for "non-empty" would start the
-    # loop on a stale request; the write hook names our payload exactly.
+    # Start the servo loop only after our exact Req payload reaches the server,
+    # avoiding stale republished Req values so the first iteration freezes Beat.
     written = threading.Event()
     payloads: list[str] = []
     original_set = nt_mcp_server.manager.set

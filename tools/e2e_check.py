@@ -1,21 +1,11 @@
 """E2E check for nt-mcp-server response contracts.
 
-Self-contained by default: starts an in-process NT4 loopback server on
-``127.0.0.1:5810`` (the same ``NetworkTableInstance.create()`` +
-``startServer()`` pattern as the pytest fixtures) and publishes its own
-topics through the client, so a bare ``uv run python tools\\e2e_check.py``
-succeeds without a sim. Pass ``--external`` to skip the loopback server
-and run against an already-running sim/NT4 server on 5810 instead.
+Starts an in-process NT4 loopback server on ``127.0.0.1:5810`` by default and
+calls tool functions from ``nt_mcp_server`` directly without stdio transport.
+Pass ``--external`` to target an already-running sim or NT4 server on 5810.
+Exits 0 only when every check passes.
 
-Drives the real tool functions from ``nt_mcp_server`` directly — no
-stdio/JSON-RPC — and asserts the shipped response contracts: connect
-reports the resolved ``target``, the default ``nt_subscribe`` file
-capture returns a receipt with ``rows >= 1`` and no sample values, and
-an offline read of the produced recording exposes ``truncated`` /
-``total_rows``. Prints PASS/FAIL per assertion and exits 0 only when
-every assertion passes.
-
-Usage: ``uv run python tools\\e2e_check.py`` (add ``--external`` for a live sim)
+Usage: ``uv run python tools\\e2e_check.py``
 """
 
 from __future__ import annotations
@@ -95,10 +85,7 @@ async def main() -> int:
         # the client so the assertions never depend on sim fixture content.
         nt_set(NUM_TOPIC, NUM_VALUE)
 
-        # A2: non-empty topic list containing the harness-owned topic.
-        # The server's announcement of a client-published topic can lag
-        # the first poll, so retry briefly (same wait_until pattern as
-        # the pytest fixtures) instead of depending on instant sync.
+        # Poll briefly because server announcements for client-published topics can lag.
         topics: list[str] = []
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:

@@ -24,10 +24,7 @@ try:  # assert_never: typing on 3.11+, typing_extensions on 3.10
 except ImportError:  # pragma: no cover - Python 3.10
     from typing_extensions import assert_never
 
-# NT4 clients only receive topics/values they subscribe to. Read methods are
-# async and poll the entry store with ``await asyncio.sleep`` for these
-# bounds after ensuring a subscription exists, so the event loop is never
-# blocked by a read.
+# Polling bounds for async NT4 reads after creating a subscription.
 _READ_TIMEOUT_SECONDS = 1.0
 _ANNOUNCE_WAIT_SECONDS = 0.5
 
@@ -73,13 +70,9 @@ def _package_version() -> str:
 class StreamDecimator:
     """Stateful per-topic sample filter shared by live and file capture.
 
-    ``keep(topic, value, time_seconds)`` returns ``False`` when the sample
-    must be dropped: ``sample_interval`` keeps at most one sample per topic
-    per interval (using the event timestamp); ``change_only`` skips samples
-    whose numeric value changed by ``<= change_only`` (bools always compare
-    by equality, as do non-numeric values). A dropped sample never updates
-    the per-topic state, matching the original inline ``subscribe()``
-    logic byte-for-byte for a fixed sample sequence.
+    Drops samples arriving within ``sample_interval`` of the last kept event,
+    or whose numeric delta is at most ``change_only`` (booleans and non-numeric
+    values check equality). Dropped samples never update per-topic state.
     """
 
     def __init__(
@@ -164,19 +157,13 @@ class NTManager:
         team_number: int | None = None,
         identity: str = "nt-mcp",
     ) -> None:
-        """Start the NT4 client against a server or team number.
+        """Start the NT4 client against one target, either ``team_number`` or ``server_ip``.
 
-        Pass exactly one target: ``team_number`` (which resolves the
-        server address from the team number) or a non-default
-        ``server_ip``/``server_port`` pair. The resolved target is
-        recorded on :attr:`target` and reported by ``connection_info``.
-
-        Raises :class:`AmbiguousTargetError` when both a ``team_number``
-        and a non-default ``server_ip`` are given, before any state
-        changes. Raises :class:`TargetMismatchError` when the client is
-        already running against a different target — call ``disconnect``
-        first. Connecting to the same target while running is an
-        idempotent no-op.
+        Raises ``AmbiguousTargetError`` if both ``team_number`` and a
+        non-default ``server_ip`` are passed, before changing state. Raises
+        ``TargetMismatchError`` when already running against another target;
+        call ``disconnect`` first. Connecting again to the same target is a
+        no-op.
         """
         if team_number is not None and server_ip != DEFAULT_SERVER_IP:
             raise AmbiguousTargetError(
@@ -294,18 +281,11 @@ class NTManager:
         regex: str | None = None,
         wildcard: str | None = None,
     ) -> list[str]:
-        """Return the names of all topics, optionally filtered.
+        """Return published topic names, optionally filtered by prefix, regex, and wildcard.
 
-        ``prefix`` matches ``topic.startswith(prefix)``. ``regex`` matches
-        the full topic name against the provided pattern. ``wildcard`` uses
-        shell-style globbing via :func:`fnmatch.fnmatch`. All filters are
-        applied together when more than one is supplied.
-
-        Uses ``NetworkTableInstance.getTopicInfo()`` and applies the filters
-        in Python. A topics-only subscription on ``"/"`` is kept so server
-        announcements populate the topic store; the first call after connect
-        waits briefly — yielding via ``await asyncio.sleep`` — for the
-        initial announcements to arrive.
+        All supplied filters AND together. Keeps a topics-only subscription on
+        ``"/"`` and waits briefly on the first call after connect for initial
+        server announcements.
         """
         inst = self._instance()
         if self._client_running:
@@ -329,15 +309,11 @@ class NTManager:
         return names
 
     async def _get_value(self, topic: str) -> ntcore.Value:
-        """Return one atomic NT value snapshot, possibly invalid.
+        """Return one atomic NT value snapshot, subscribing and polling if needed.
 
-        A client only receives a remote topic's value while a
-        subscription exists, so the first read of a topic creates a
-        cached ``GenericSubscriber`` and polls the entry store — yielding
-        via ``await asyncio.sleep`` — until the value arrives or
-        ``_READ_TIMEOUT_SECONDS`` elapses. When the client is not
-        running, an invalid value is returned immediately
-        without polling.
+        Returns an invalid snapshot immediately when the client is not running.
+        Otherwise creates a cached ``GenericSubscriber`` on first read and polls
+        up to ``_READ_TIMEOUT_SECONDS``.
         """
         inst = self._instance()
         entry = inst.getEntry(topic)
@@ -376,15 +352,12 @@ class NTManager:
         return {topic: await self.get(topic) for topic in topics}
 
     async def get_multiple_with_metadata(self, topics: list[str]) -> dict[str, Any]:
-        """Return values and metadata maps from one NT snapshot per topic.
+        """Return ``values`` and ``metadata`` from one atomic NT snapshot per topic.
 
-        ``type`` is the snapshot's NT storage type (e.g. ``int``, ``double[]``),
-        or None for an invalid value. Positive timestamps are microseconds
-        in the client's local NT clock and the NT server clock respectively;
-        nonpositive/unavailable timestamps become None (including the pinned
-        NT Value factory's server-time placeholder of 1). Reads are sequential,
-        not atomic across topics. Custom topic type labels/properties remain
-        available separately through ``get_info``.
+        Reads run sequentially across topics. ``type`` is the NT storage type
+        (or None if invalid). Positive timestamps are client/server NT clock
+        microseconds; nonpositive timestamps and the local placeholder ``1``
+        become None.
         """
         values: dict[str, Any] = {}
         metadata: dict[str, Any] = {}
@@ -426,21 +399,12 @@ class NTManager:
         after_time_us: int | None = None,
         poll_interval: float = 0.01,
     ) -> dict[str, Any]:
-        """Poll ``topic`` until ``until(value)`` holds or ``timeout`` elapses.
+        """Poll ``topic`` until ``until(value)`` holds or ``timeout`` expires.
 
-        Returns ``{"found": bool, "value": Any, "time_us": int,
-        "elapsed_seconds": float}``. The first read subscribes to the topic
-        via ``_get_value``; later iterations re-read the local snapshot,
-        yielding via ``await asyncio.sleep(poll_interval)``, so a *new*
-        value is observed rather than merely a valid one. With ``until``
-        set to ``None`` the wait ends as soon as a valid value is seen.
-
-        ``after_time_us`` raises the bar from "a valid value" to "a value
-        newer than this local timestamp": a snapshot whose ``time()`` is not
-        greater is ignored. Pass the value returned by an earlier
-        ``get_value_with_time`` to refuse a retained reply and require a
-        fresh one. The last observed value is always returned, including on
-        timeout.
+        Returns ``{"found", "value", "time_us", "elapsed_seconds"}``, always
+        reporting the last observed value. Subscribes via ``_get_value`` on the
+        first read, then polls the local snapshot. Pass ``after_time_us`` to
+        ignore snapshots whose local timestamp is not strictly newer.
         """
         start = time.monotonic()
         deadline = start + timeout
@@ -471,11 +435,9 @@ class NTManager:
             snapshot = entry.getValue()
 
     async def get_info(self, topic: str) -> dict | None:
-        """Return JSON-serializable metadata for ``topic`` or ``None``.
+        """Return ``{"name", "type_str", "properties"}`` for ``topic``, or ``None``.
 
-        ``{"name": str, "type_str": str, "properties": str}`` built from
-        the matching ``TopicInfo``; ``None`` if the topic is not published.
-        Pure store read — no polling, so the coroutine never yields.
+        Pure local store read with no polling.
         """
         for info in self._instance().getTopicInfo():
             if info.name == topic:
@@ -496,17 +458,11 @@ class NTManager:
     def set(
         self, topic: str, value: Any, strict_type_check: bool = False
     ) -> dict[str, Any]:
-        """Publish ``value`` to ``topic``.
+        """Publish ``value`` to ``topic`` and return ``{"ok": bool, "warning": str | None}``.
 
-        Returns ``{"ok": bool, "warning": str | None}``. If the topic is
-        already published with a known type and ``value`` does not match,
-        a warning is returned. When ``strict_type_check`` is ``True`` the
-        write is refused and ``ok`` is ``False``; otherwise the write is
-        still attempted.
-
-        Dispatches on the Python type — bool checked before int — to the
-        matching entry setter; homogeneous lists use the array setters.
-        Unsupported or mixed types set ``ok`` to ``False``.
+        Checks known topic types and returns a warning on mismatch; when
+        ``strict_type_check=True``, refuses the write with ``ok=False``.
+        Dispatches on Python type (bool before int) and homogeneous arrays.
         """
         warning: str | None = None
         type_str = self._topic_type_str(topic)
@@ -564,15 +520,12 @@ class NTManager:
         regex: str | None = None,
         wildcard: str | None = None,
     ) -> AsyncIterator[tuple[str, Any, float]]:
-        """Yield matching ``(topic, value, time_seconds)`` updates.
+        """Yield matching ``(topic, value, time_seconds)`` updates until closed.
 
-        Runs indefinitely until the consumer stops iterating. Each stream
-        owns its own ``MultiSubscriber`` and ``NetworkTableListenerPoller``
-        (fresh per call; never reused from ``self``); both are closed in a
-        ``finally`` block when the generator is closed. ``kImmediate`` emits
-        the current value once per topic, then ``kValueAll`` on every change.
-        Prefix and exact-topic lists are ORed internally; different selector
-        kinds are ANDed. At least one selector kind is required.
+        Allocates a fresh ``MultiSubscriber`` and ``NetworkTableListenerPoller``
+        per call and closes both on exit. Emits initial values via
+        ``kImmediate`` followed by ``kValueAll`` updates. Selectors OR within
+        lists and AND across kinds; at least one selector is required.
         """
         selector = TopicSelector(prefixes, topics, regex, wildcard)
         if selector.empty:
@@ -617,21 +570,12 @@ class NTManager:
         regex: str | None = None,
         wildcard: str | None = None,
     ) -> dict[str, Any]:
-        """Sample selected value updates for ``duration`` seconds.
+        """Collect matching live updates for ``duration`` seconds.
 
-        Returns ``{topic: samples | summary}``. Each sample is
-        ``{"time": float_s, "value": jsonable}``. ``sample_interval``
-        decimates to at most one sample per topic per interval (using the
-        event timestamp). ``change_only`` skips samples whose numeric value
-        changed by ``<= change_only``; non-numeric values are skipped only
-        when unchanged. ``format="summary"`` replaces each topic's sample
-        list with ``{"count", "last_value", "last_time", "min", "max",
-        "mean"}``. ``limit`` caps each topic's collected sample list to its
-        first ``limit`` samples.
-
-        ``asyncio.timeout`` enforces the deadline when no events flow; the
-        monotonic check provides an early exit when events flow past the
-        deadline.
+        Returns ``{topic: samples | summary}`` with optional ``sample_interval``
+        and ``change_only`` decimation, per-topic ``limit``, and
+        ``format="summary"`` reduction. Uses ``asyncio.timeout`` alongside a
+        monotonic check so both idle and busy streams stop on time.
         """
         results: dict[str, list[dict]] = {}
         end = time.monotonic() + duration

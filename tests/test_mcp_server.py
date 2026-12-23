@@ -1,20 +1,9 @@
-"""Tool-level tests for the FastMCP server (:mod:`nt_mcp_server`).
+"""Tool-level integration tests for :mod:`nt_mcp_server`.
 
-Each run spins up a real pyntcore NT4 server in-process
-(``NetworkTableInstance.create()``) on port 5810 — the same loopback
-recipe as ``tests/test_nt_manager.py`` — and drives the MCP tools as
-plain functions from :mod:`nt_mcp_server` (``nt_mcp_server.nt_read_topics(...)``
-etc.), never through the stdio transport.
-
-The module-level ``nt_mcp_server.manager`` uses
-``NetworkTableInstance.getDefault()`` as its client, a different
-instance than the fixture server, so this is genuine cross-instance NT4
-traffic. The module-scoped ``mcp_synced`` fixture connects with
-``nt_connect`` and waits for the fixture topics to sync once per module;
-every test then reuses the same connected manager. Sync tools
-(``nt_write_topics``, ``nt_disconnect``,
-``nt_connection_info``) are called directly; async tools are awaited
-under ``pytest.mark.anyio``.
+Starts an in-process pyntcore NT4 server on port 5810 and calls MCP tool
+functions directly without stdio transport. The module-scoped ``mcp_synced``
+fixture connects the default client instance once and waits for fixture topics
+to sync. Sync tools run directly; async tools run under ``pytest.mark.anyio``.
 """
 
 from __future__ import annotations
@@ -1721,12 +1710,7 @@ def test_nt_query_single_topic_char_ceiling_worst_case(tmp_path) -> None:
     assert result["total_rows"] == 6000
 
 
-# --- Output-budget regression tests (plan checkbox 10) -----------------------
-#
-# These lock the budget invariant end to end through the MCP tools so the
-# unbounded-samples defect class cannot return. The authoritative worst case
-# (f) publishes its own churning topic so the assertion does not depend on
-# how many topics the module fixture happens to publish.
+# Output-budget regression tests locking the 60k-char cap end to end.
 
 
 RECEIPT_KEYS = {

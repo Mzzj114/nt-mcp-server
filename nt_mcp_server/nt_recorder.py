@@ -1,17 +1,11 @@
-"""Standalone CLI recorder: writes NetworkTables value events to NDJSON.
+"""Standalone NT4 NDJSON recorder CLI and synchronous offline reader API.
 
-Not an MCP tool. Connects to an NT4 server via ``NTManager``, subscribes
-to a set of prefixes, and writes one JSON object per value event to a
-timestamped ``.ndjson`` file. Status diagnostics go to stderr; NDJSON
-goes only to the file.
-
-Exit codes: 0 clean, 1 connection failure, 2 disk/IO error.
+Exit codes for CLI: 0 clean, 1 connection failure, 2 disk/I/O error.
 
 Usage::
 
     uv run nt-recorder --prefixes /SmartDashboard/ --output-dir ./recordings
     python -m nt_mcp_server.nt_recorder --team 254 --duration 30
-    python -m nt_mcp_server.nt_recorder --duration 0.1 --prefixes /SmartDashboard/ --output-dir tests/tmp_recordings
 """
 
 from __future__ import annotations
@@ -39,22 +33,13 @@ _CONNECT_POLL_SECONDS = 0.05
 
 
 class Recorder:
-    """Record NetworkTables value events to an NDJSON file.
+    """Write live NetworkTables events to an NDJSON file plus a ``.meta.json`` sidecar.
 
-    One JSON object per event: ``{"time": float, "topic": str, "value": jsonable}``.
-    The file is flushed after every line and closed when ``run`` returns.
-    When ``duration`` is None, runs until ``stop_event`` is set.
-
-    Optional capture filters (all default None = unfiltered, uncapped):
-    ``sample_interval`` keeps at most one sample per topic per interval,
-    ``change_only`` drops samples whose value changed by <= the threshold,
-    both via the same ``StreamDecimator`` used by ``NTManager.subscribe``.
-    ``max_capture_rows`` stops capture once that many rows are written.
-    After ``run()``: ``rows`` (int), ``topics`` (sorted unique names written),
-    ``truncated`` (True only when the cap stopped capture early), plus actual
-    capture wall-clock and event-span metadata. Metadata is persisted in a
-    sibling ``.meta.json`` file so offline readers do not confuse stale NT
-    last-change timestamps with the capture duration.
+    Flushes every line and closes when ``duration``, ``max_capture_rows``,
+    ``idle_stop_seconds``, or ``stop_event`` ends capture. Supports
+    ``sample_interval`` and ``change_only`` filtering via ``StreamDecimator``,
+    and exposes ``rows``, ``topics``, ``truncated``, and capture/event timing
+    attributes after ``run()`` finishes.
     """
 
     def __init__(
@@ -301,11 +286,8 @@ async def _wait_for_connection(manager: NTManager) -> bool:
     return manager.connection_info()["connected"]
 
 
-# --- Offline reader API -----------------------------------------------------
-# Synchronous readers for NDJSON recording files. No live NT connection.
-# Do NOT call these on a file currently being written by an active Recorder;
-# the reader has no writer-detection — the caller must ensure the recording
-# is closed first.
+# Offline reader API. Synchronous NDJSON readers with no live NT connection.
+# Never call these on a file that an active Recorder is still writing.
 
 
 def _resolve_recording(
@@ -442,16 +424,10 @@ def _read_capture_metadata(recording_path: str) -> dict[str, Any] | None:
 
 
 def list_recordings(output_dir: str = "./recordings") -> list[dict]:
-    """List ``.ndjson`` recordings in ``output_dir``, newest first.
+    """List closed ``.ndjson`` recordings in ``output_dir``, newest first.
 
-    Returns a list of
-    ``{"id": filename, "path": full_path, "size_bytes": int,
-    "modified": float, "modified_iso": str}`` for each ``.ndjson`` file,
-    plus capture-clock and event-span fields when a metadata sidecar exists.
-    If ``output_dir`` does not exist, returns ``[]``.
-
-    Note: do not call reader functions on a recording currently being
-    written by an active ``Recorder``.
+    Returns ``[]`` if ``output_dir`` is missing. Includes sidecar timing fields
+    when present. Never call on an actively written recording.
     """
     if not os.path.isdir(output_dir):
         return []
@@ -749,33 +725,14 @@ def get_history(
     time_basis: str = "event",
     window: dict[str, Any] | None = None,
 ) -> list[dict] | dict:
-    """Return the event history for one topic.
+    """Return events or a summary for one topic from a closed recording.
 
-    Each entry is ``{"time": float, "value": jsonable}`` — same shape as
-    live ``nt_subscribe`` entries. ``start`` is inclusive (``time >= start``);
-    ``end`` is exclusive (``time < end``). ``last_seconds`` selects the most
-    recent N seconds. ``sample_interval`` decimates before ``limit`` caps
-    the retained samples, and
-    ``format="summary"`` returns min/max/mean/last.
-
-    ``time_basis="event"`` (default) filters on NT last-change timestamps.
-    ``time_basis="capture"`` uses each event's wall-clock ``capture_time``
-    and accepts ISO-8601 or ``+seconds`` bounds relative to capture start;
-    legacy recordings without capture timestamps are refused.
-
-    Missing file returns ``[]``. Malformed lines are skipped with a warning
-    to stderr.
-
-    ``window`` may carry an already-resolved window (as returned by
-    ``describe_window``); when supplied, its absolute ``start``/``end`` are
-    reused and no extra bounds scan is performed.
-
-    With ``return_meta=True`` the return value is
-    ``{"samples": [...] | "summary": {...}, "rows": int, "total_rows": int,
-    "truncated": bool, "window": {...}}`` instead: ``rows`` is the number of
-    entries actually returned, ``total_rows`` counts ALL matching events
-    (counted even past the ``limit`` clip), and ``truncated`` is
-    ``total_rows > rows``.
+    Filters by ``[start, end)`` or ``last_seconds`` on ``time_basis`` (``event``
+    or ``capture``), decimates with ``sample_interval``, then caps to ``limit``.
+    Reuses a pre-resolved ``window`` dict when supplied. Missing files return
+    ``[]``, and malformed lines log to stderr and skip. With
+    ``return_meta=True``, wraps the result with ``rows``, ``total_rows`` (before
+    limits), ``truncated``, and ``window``.
     """
     path = _resolve_recording(recording_id, output_dir)
     if path is None:
@@ -832,21 +789,12 @@ def get_recording_info(
     topic_limit: int = 100,
     include_activity: bool = False,
 ) -> dict:
-    """Return metadata for a recording.
+    """Return metadata and a bounded, filtered topic list for a recording.
 
-    New recordings report actual ``capture_duration_seconds`` separately
-    from ``event_span_seconds`` (the span of NT last-change timestamps), and
-    use capture time for the backward-compatible ``duration_seconds`` field.
-    Legacy recordings without a metadata sidecar use event span and report
-    ``duration_source="event_span"``. Also includes sample/topic counts and
-    ordinary file metadata. Missing files return an ``error`` key.
-
-    ``include_activity=True`` adds a bounded ``activity`` map for the first
-    ``topic_limit`` matching topics, with ``first_time``, ``last_time``,
-    ``span_seconds``, ``mean_interval_seconds``, ``effective_hz``,
-    ``max_gap_seconds`` and ``last_change_age_seconds`` (relative to the
-    recording's latest event timestamp). ``activity_truncated`` reports
-    whether more matching topics exist.
+    Uses wall-clock ``capture_duration_seconds`` for ``duration_seconds`` when
+    a sidecar exists, falling back to ``event_span_seconds`` with
+    ``duration_source="event_span"`` on legacy files. Set
+    ``include_activity=True`` to add per-topic timing stats for returned topics.
     """
     if not 1 <= topic_limit <= 1000:
         raise ValueError("topic_limit must be between 1 and 1000")
@@ -976,18 +924,12 @@ def get_windows(
     return_meta: bool = False,
     window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return contiguous activity windows per topic.
+    """Group each matching topic's events into contiguous activity windows.
 
-    A window starts when a topic has no event for more than ``gap_seconds``
-    and ends at its last event in the burst. Each window reports ``start``,
-    ``end``, ``duration_seconds``, ``samples`` and
-    ``mean_interval_seconds``. ``start`` is inclusive and ``end`` is
-    exclusive for the query window. ``limit`` caps windows per topic.
-
-    With ``return_meta=True`` the return value is
-    ``{"topics": {...}, "rows": int, "total_rows": int, "truncated": bool,
-    "window": {...}}`` instead, where ``total_rows`` counts windows before
-    the per-topic ``limit`` clip.
+    Splits a topic into a new window whenever consecutive events sit more than
+    ``gap_seconds`` apart. ``limit`` caps windows per topic. With
+    ``return_meta=True``, returns ``rows``, pre-limit ``total_rows``,
+    ``truncated``, and ``window``.
     """
     if gap_seconds <= 0:
         raise ValueError("gap_seconds must be greater than 0")
@@ -1099,20 +1041,12 @@ def build_table(
     time_basis: str = "event",
     window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Resample selected topics onto one common time grid.
+    """Resample matching topics onto one time grid spaced by ``interval_seconds``.
 
-    Each grid row is ``{"time": t, "values": {topic: value | null}}``. A
-    topic's value is the last sample at or before ``t`` when that sample is
-    no more than ``max_gap_seconds`` old; otherwise null. ``max_rows`` caps
-    the number of built grid rows, while ``total_rows`` reports the
-    uncapped count so clipping is visible. ``start``/``end`` follow the
-    selected ``time_basis``. There is no per-topic source cap: every sample
-    inside the window contributes, so a dense topic's tail is never silently
-    dropped.
-
-    ``window`` may carry an already-resolved window (as returned by
-    ``describe_window``); when supplied, its absolute ``start``/``end`` are
-    reused and no extra bounds scan is performed.
+    Carries each topic's last value forward up to ``max_gap_seconds``, else
+    emits null. Reads every source sample in the window (no per-topic source
+    cap), builds up to ``max_rows`` grid rows, and reports the uncapped count in
+    ``total_rows``. Reuses ``window`` when supplied.
     """
     if interval_seconds <= 0:
         raise ValueError("interval_seconds must be greater than 0")
@@ -1234,35 +1168,15 @@ def subscribe_offline(
     time_basis: str = "event",
     window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return events matching topic selectors.
+    """Return matching events or summaries per topic from a closed recording.
 
-    Returns ``{topic: [{"time": float, "value": jsonable}, ...] | summary}``.
-    Prefix and exact-topic lists are ORed internally; different selector
-    kinds are ANDed. At least one selector kind is required.
-    ``start`` is inclusive, ``end`` is exclusive. ``last_seconds`` selects
-    the most recent N seconds. If ``limit`` is given, it is applied per-topic
-    after decimation (each topic gets at most ``limit`` retained entries).
-    ``sample_interval`` and
-    ``format="summary"`` behave like live ``nt_subscribe``. Missing file
-    returns ``{}``. Malformed lines are skipped with a warning to stderr.
-
-    ``time_basis="event"`` (default) filters on NT last-change timestamps.
-    ``time_basis="capture"`` uses each event's wall-clock ``capture_time``
-    and accepts ISO-8601 or ``+seconds`` bounds relative to capture start;
-    legacy recordings without capture timestamps are refused.
-
-    ``window`` may carry an already-resolved window (as returned by
-    ``describe_window``); when supplied, its absolute ``start``/``end`` are
-    reused and no extra bounds scan is performed.
-
-    With ``return_meta=True`` the return value is
-    ``{"topics": {topic: [...] | summary}, "rows": int, "total_rows": int,
-    "truncated": bool, "window": {...}}`` instead: ``rows`` is the number of
-    entries actually returned, ``total_rows`` counts ALL matching events
-    (counted even past the ``limit`` clip), and ``truncated`` is
-    ``total_rows > rows``.
-
-    Note: do not call on a recording currently being written.
+    Selectors OR within ``prefixes`` or ``topics`` and AND across kinds; at
+    least one selector is required. Filters by ``[start, end)`` or
+    ``last_seconds`` on ``time_basis`` (``event`` or ``capture``), decimates via
+    ``sample_interval``, and caps per topic with ``limit``. Reuses ``window``
+    when supplied. With ``return_meta=True``, wraps ``topics`` with ``rows``,
+    pre-limit ``total_rows``, ``truncated``, and ``window``. Never call on an
+    actively written recording.
     """
     selector = TopicSelector(prefixes, topics, regex, wildcard)
     if selector.empty:

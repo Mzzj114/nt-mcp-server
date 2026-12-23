@@ -1,9 +1,8 @@
 """FastMCP server exposing FRC NetworkTables to AI agents.
 
-Thin MCP layer: every tool delegates to the module-level ``NTManager``
-from ``nt_manager``. No ntcore imports here — all NetworkTables logic
-lives in the manager. Run with ``uv run nt-mcp-server`` or
-``python -m nt_mcp_server`` (stdio transport, the default for ``mcp.run()``).
+Thin MCP layer delegating all NT4 work to ``NTManager`` in ``nt_manager`` with
+no ``ntcore`` imports here. Launch over stdio with ``uv run nt-mcp-server`` or
+``python -m nt_mcp_server``.
 """
 
 import asyncio
@@ -261,10 +260,8 @@ TimeBasis = Annotated[
 _subscription_tasks: dict[str, asyncio.Task] = {}
 _subscription_buffers: dict[str, list[dict[str, Any]]] = {}
 
-# Nonblocking file recordings. The recording id is both the public handle
-# and the NDJSON filename, so callers never need to rediscover the file.
-# Completed recordings are reaped by a task done-callback; a small bounded
-# cache keeps the latest receipts available to a late nt_stop_recording.
+# Nonblocking file recordings. Recording id matches the NDJSON filename.
+# A done-callback reaps finished recorders into a bounded receipt cache.
 _recording_tasks: dict[str, asyncio.Task[str]] = {}
 _recorders: dict[str, nt_recorder.Recorder] = {}
 _completed_receipts: dict[str, dict] = {}
@@ -484,14 +481,10 @@ def _bounded_events(response: dict, key: str, output: str, max_rows: int) -> dic
 
 
 def _bound_table_response(response: dict, max_chars: int) -> dict:
-    """Trim table columns and rows until the whole envelope fits ``max_chars``.
+    """Trim table columns and rows until the serialized envelope fits ``max_chars``.
 
-    ``enforce_max_chars`` can only drop table rows; the sibling ``columns``
-    list is outside its trim-able container, so a recording with many long
-    topic names can exceed the ceiling with zero rows. This first drops the
-    alphabetically-last columns (removing their keys from every row) until
-    the empty-table envelope fits, then lets ``enforce_max_chars`` spend the
-    remaining budget on rows.
+    Drops alphabetically-last columns first so long topic names cannot overflow
+    the ceiling with zero rows, then runs ``enforce_max_chars`` on ``table``.
     """
     columns = list(response.get("columns", []))
     table = response.get("table", [])
@@ -668,22 +661,15 @@ async def nt_read_topics(
         )),
     ] = False,
 ) -> dict:
-    """Read current values for one or more exact topic names.
+    """Read current values for one or more exact topics.
 
-    Returns ``{"connected": bool, "values": {topic: value | null}}``;
-    unknown topics have null values. Opt in with ``include_metadata=True``
-    to add ``metadata: {topic: {type, valid, local_time_us, server_time_us}}``.
-    Each value and its metadata come from one atomic NT value snapshot;
-    the batch is not atomic across topics. Type is the NT storage type,
-    not inferred from JSON. Invalid values have null type/timestamps;
-    nonpositive/unavailable timestamps and the server-time placeholder 1
-    are null even for valid values.
-    Timestamps are microseconds in the local client and server NT clocks,
-    not assumed wall-clock or robot FPGA time. A value timestamp is not
-    acknowledgment of a command on another topic; robot-side clock
-    comparisons may require robot-side instrumentation.
-    ``nt_get_topic_info`` returns topic type labels/properties, and
-    ``nt_sample`` observes changes over a time window.
+    Returns ``{"connected": bool, "values": {topic: value | null}}`` with null
+    for unknown topics. Pass ``include_metadata=True`` to add
+    ``metadata: {topic: {type, valid, local_time_us, server_time_us}}`` from the
+    same per-topic NT value snapshot. Batch reads run sequentially. ``type`` is
+    the NT storage type, invalid values return null fields, and nonpositive
+    timestamps or the local placeholder ``1`` become null. Timestamps are NT
+    clock microseconds, not wall-clock or FPGA time.
     """
     if not manager.is_connected():
         return {"connected": False, "error": "NT server disconnected"}
@@ -811,22 +797,18 @@ async def nt_sample(
     regex: RegexFilter = None,
     wildcard: WildcardFilter = None,
 ) -> dict:
-    """Sample selected live updates for a fixed window and return bounded results.
+    """Sample live updates over a fixed window and return bounded results.
 
-    Receives available initial values followed by incoming value updates;
-    it does not periodically read unchanged values. A quiet topic may have
-    only one sample. Initial NT timestamps can predate this sampling window.
-    ``sample_interval`` filters received events before row limits; it does
-    not set a polling rate or create samples.
+    Captures available initial values plus incoming changes; unchanged topics do
+    not emit periodic samples, and initial NT timestamps can predate the window.
+    ``sample_interval`` decimates incoming events before row limits.
 
-    Returns ``samples`` keyed by topic, ``rows``, ``total_rows`` and
-    ``truncated``. Summary mode returns statistics over retained samples;
-    ``last_value`` is the last event retained after filters and output
-    limits, which may precede the end of the window. Samples mode returns
-    timestamp/value rows. Selectors are ANDed across
-    kinds and ORed within lists. A bare "/" prefix is refused.
-    ``nt_start_recording`` captures a human-controlled window to a file;
-    ``nt_start_subscription`` buffers updates for later polling.
+    Returns ``samples`` keyed by topic, ``rows``, ``total_rows``, and
+    ``truncated``. ``output="summary"`` computes stats over retained rows;
+    ``output="samples"`` returns timestamp and value rows. Selectors OR within
+    lists and AND across kinds, and bare "/" requires a narrowing selector. Use
+    ``nt_start_recording`` for file capture or ``nt_start_subscription`` for
+    later polling.
     """
     if not manager.is_connected():
         return {"connected": False, "error": "NT server disconnected"}
@@ -1046,18 +1028,13 @@ async def nt_start_recording(
 ) -> dict:
     """Start an NDJSON recording and return its id immediately.
 
-    Use ``nt_stop_recording(recording_id)`` after the human-controlled test
-    window. The stop call closes the file and returns the compact receipt;
-    do not use offline readers before it reports ``stopped: true``.
-    Records the same initial values and incoming updates as ``nt_sample``;
-    it does not periodically read unchanged values. ``sample_interval``
-    filters received events rather than generating periodic readings.
-    Selector kinds are ANDed; list entries ORed. With no selectors, records
-    every topic (equivalent to ``prefixes=["/"]``). ``label`` is echoed by
-    receipts and recordings; ``idle_stop_seconds`` ends capture after a
-    quiet period so a forgotten stop does not inflate the file.
-    ``nt_sample`` returns a fixed window inline; ``nt_start_subscription``
-    buffers events for polling.
+    Call ``nt_stop_recording(recording_id)`` after the test window to close the
+    file and receive a value-free receipt. Wait until stop reports
+    ``stopped: true`` before querying the file offline. Captures initial values
+    and incoming updates, with ``sample_interval`` decimating received events.
+    Selectors OR within lists and AND across kinds; passing no selectors records
+    every topic. ``label`` persists into receipts and listings, and
+    ``idle_stop_seconds`` closes capture after a quiet window.
     """
     if not manager.is_connected():
         return {"connected": False, "error": "NT server disconnected"}
@@ -1128,16 +1105,13 @@ async def nt_start_recording(
     }
 )
 async def nt_stop_recording(recording_id: RecordingId) -> dict:
-    """Stop a nonblocking recording and return its compact file receipt.
+    """Stop an active recording and return its compact receipt.
 
-    Timing and counts describe the full capture. ``label``, ``idle_stopped``,
-    ``idle_stop_seconds`` and ``last_activity_age_seconds`` report the
-    recording label and whether an idle timeout ended capture, plus how long
-    the file was quiet before it closed. ``topics`` previews at most five
-    names within 500 serialized characters; ``topics_truncated`` marks
-    omitted names, independently of the captured-row ``truncated`` flag.
-    Use ``nt_get_recording_info`` with this ``recording_id`` and optional
-    topic filters for bounded discovery of the recorded topics.
+    Timing, counts, ``label``, ``idle_stopped``, ``idle_stop_seconds``, and
+    ``last_activity_age_seconds`` cover the full capture. ``topics`` previews up
+    to 5 names within 500 characters and sets ``topics_truncated`` when clipped.
+    Pass ``recording_id`` to ``nt_get_recording_info`` for filtered topic
+    discovery.
     """
     recorder = _recorders.get(recording_id)
     task = _recording_tasks.get(recording_id)
@@ -1225,18 +1199,13 @@ def nt_get_recording_info(
         ),
     ] = False,
 ) -> dict:
-    """Return metadata and a bounded, filterable topic list for a recording.
+    """Return recording metadata and a bounded, filterable topic list.
 
-    Includes actual capture duration, NT event timestamp span, total sample
-    count, topic count, file size and timestamps. Legacy recordings without
-    a metadata sidecar explicitly fall back to their event span.
-    ``topic_count`` describes the whole file; ``matching_topic_count``
-    describes names matching all filters. ``topics_returned`` and
-    ``topics_truncated`` report clipping of the sorted topic list.
-    ``include_activity=True`` adds a bounded ``activity`` map for the same
-    returned topics; its ``effective_hz`` and ``max_gap_seconds`` reveal
-    change-driven gaps and the real telemetry rate.
-    ``nt_query_recording`` returns values; ``nt_list_recordings`` finds files.
+    Reports capture duration, NT event span, sample and topic counts, file size,
+    and timestamps. Legacy files without a sidecar fall back to event span.
+    ``topic_count`` covers the whole file; ``matching_topic_count``,
+    ``topics_returned``, and ``topics_truncated`` track filtered results. Set
+    ``include_activity=True`` to add per-topic timing stats for returned topics.
     """
     dir_ = output_dir or os.environ.get("NT_RECORDINGS_DIR", "./recordings")
     recording_id, error = _closed_recording_id(recording_id, dir_)
@@ -1293,41 +1262,29 @@ def nt_query_recording(
     table_interval_seconds: TableInterval = 0.1,
     table_max_gap_seconds: TableMaxGap = 1.0,
 ) -> dict:
-    """Return selected events from a recording.
+    """Query selected events from a closed recording.
 
-    ``prefixes`` and exact ``topics`` are ORed within their lists; selector
-    kinds are ANDed. ``regex`` and ``wildcard`` match full topic names.
+    Selectors OR within ``prefixes`` or ``topics`` and AND across kinds. Bare
+    ``"/"`` requires a narrowing selector; use ``nt_get_recording_info`` to find
+    topic names first.
 
-    ``last_seconds`` selects the most recent N seconds in ``time_basis``.
-    ``time_basis="event"`` (default) uses NT last-change timestamps;
-    ``time_basis="capture"`` uses the recorder's wall-clock per-event
-    ``capture_time`` and accepts ISO-8601 or ``+seconds`` bounds relative
-    to capture start. Legacy recordings without capture metadata are
-    refused for capture-basis queries. Every successful response echoes the
-    resolved ``window``.
+    Time bounds use ``time_basis="event"`` for NT timestamps or
+    ``time_basis="capture"`` for wall-clock ``capture_time`` with ISO-8601 or
+    ``+seconds`` offsets on newer files. Every reply echoes the resolved
+    ``window``. ``sample_interval`` decimates per-topic events before limits.
 
-    ``sample_interval`` decimates per-topic events before row limits; it
-    does not generate regularly spaced samples. ``output="summary"`` returns
-    statistics over rows retained after filtering and output limits, with
-    value ``std`` and timing ``effective_hz``, ``max_gap_seconds`` and
-    ``span_seconds``. ``last_value`` is the last retained event, which may
-    precede the end of the selected window. ``output="windows"`` returns
-    contiguous activity intervals per topic, splitting when the quiet gap
-    exceeds ``window_gap_seconds``; each window reports ``start``, ``end``,
-    ``duration_seconds``, ``samples`` and ``mean_interval_seconds``.
-    ``output="table"`` resamples selected topics onto a common grid spaced
-    by ``table_interval_seconds``; each row is
-    ``{"time": t, "values": {topic: value | null}}`` and a topic's last
-    sample is reused only within ``table_max_gap_seconds``. Table mode reads
-    every source sample in the window; ``limit`` does not cap per-topic
-    source data there. ``limit`` caps entries per topic for samples/summary
-    and windows per topic for windows; ``max_rows`` caps the total across
-    topics. The response always states ``rows``, ``total_rows`` and
-    ``truncated`` so clipping is never silent, including per-topic window
-    clipping. A bare ``"/"`` prefix is refused; ``nt_get_recording_info``
-    discovers topic names for a narrower query. A final character ceiling
-    keeps the whole response under 60,000 serialized characters; table
-    columns trimmed to fit set ``columns_truncated`` and ``truncated``.
+    Output modes:
+    - ``samples``: timestamp and value rows per topic.
+    - ``summary``: stats over retained rows, including ``std``, ``effective_hz``,
+      ``max_gap_seconds``, and ``span_seconds``.
+    - ``windows``: contiguous activity intervals split at ``window_gap_seconds``.
+    - ``table``: common grid spaced by ``table_interval_seconds``, carrying
+      values forward up to ``table_max_gap_seconds`` over all window samples.
+
+    ``limit`` caps items per topic for samples, summary, and windows; ``max_rows``
+    caps total rows. Responses stay under 60,000 serialized characters and always
+    report ``rows``, ``total_rows``, and ``truncated``, plus ``columns_truncated``
+    when table columns are dropped.
     """
     if output not in ("summary", "samples", "windows", "table"):
         return {
@@ -1539,9 +1496,7 @@ def _bounded_log_records(response: dict, key: str) -> tuple[dict, bool]:
 # an 8 KB stdout cannot starve the log list of its whole budget.
 _DEBUG_LOG_BUDGET = 20_000
 
-# Debug replies carry text and name lists, not sample rows. These are the
-# fields the generic trimmer halves, in this order, when a reply is over the
-# server-wide ceiling (each pass halves every candidate once).
+# Fields halved in order when a debug reply exceeds the character ceiling.
 _DEBUG_TEXT_FIELDS = (
     "result_repr",
     "stdout",
@@ -1551,11 +1506,8 @@ _DEBUG_TEXT_FIELDS = (
     "signature",
 )
 
-# ``error`` is a short machine-readable code and ``message``/``hint`` are often
-# short too, so they are never halved by the generic pass: fragmenting
-# ``module_not_loaded`` into ``module_n`` would break the contract the code
-# exists for. Only genuinely long values (a module-body exception can be 100 KB)
-# are shortened, down to this threshold, in a dedicated pass.
+# Trim ``error``, ``message``, and ``hint`` only above this length so short
+# machine error codes never get cut in half.
 _DEBUG_LONG_TEXT_FIELDS = ("error", "message", "hint")
 _DEBUG_LONG_TEXT_THRESHOLD = 512
 _DEBUG_NAME_LISTS = (
@@ -1644,16 +1596,10 @@ def _trim_debug_fields(response: dict, touched: set[str]) -> bool:
 def _trim_debug_response(
     response: dict, *, ceiling: int = _MAX_RESPONSE_CHARS
 ) -> dict:
-    """Hold a debug reply under the server-wide serialized ceiling.
+    """Trim debug reply text and name lists until it fits ``ceiling``.
 
-    Debug replies are not row-shaped: their size can sit in one 8 KB stdout
-    string, a traceback, a sorted member list, or warnings. When over
-    ``ceiling``, halve the known text-bearing fields in a fixed order until the
-    reply fits: strings shrink toward "" and name lists toward []. Anything shortened
-    sets top-level ``truncated``; the field flags stay truthful because they
-    are set only when their own field was shortened. Odd shapes are inspected,
-    never indexed, so the pass cannot raise; each pass strictly shrinks a
-    bounded value, so it always terminates.
+    Halves known text fields and name lists in order, setting ``truncated``
+    (and ``logs_truncated`` if logs changed) whenever anything shrinks.
     """
     touched: set[str] = set()
     while True:
@@ -1669,13 +1615,10 @@ def _trim_debug_response(
 
 
 def _bound_run_response(response: dict) -> dict:
-    """Bound a run reply without sacrificing the newest drained log records.
+    """Cap a run reply under the ceiling while reserving room for newest logs.
 
-    A run reply can carry three 8 KB strings *and* the drained log ring. Trim
-    the non-log part first (leaving a log budget), then let the row-aware log
-    bound spend that budget newest-first, then apply the generic ceiling as the
-    final backstop. Trimming everything at once would let an escaped stdout
-    consume the whole ceiling and squeeze every log record out.
+    Trims non-log fields first with ``_DEBUG_LOG_BUDGET`` held back, drops old
+    log records newest-first, then applies a final generic pass.
     """
     if "logs" not in response:
         return _trim_debug_response(response)
@@ -1704,25 +1647,17 @@ def _bound_run_response(response: dict) -> dict:
     }
 )
 async def nt_debug_status(timeout_seconds: StatusTimeout = 2.0) -> dict:
-    """Check whether the robot's debug agent is installed, reachable and looping.
+    """Check whether the robot debug agent is installed, reachable, and looping.
 
-    Call this first when any ``nt_debug_*`` tool fails, and before running code
-    on a robot you have not just deployed. It is the only token-exempt debug
-    op, so its answer separates failures that otherwise look alike:
-    ``agent_not_installed`` means no ``/Debug/Beat`` (add ``DebugAgent`` to
-    robot.py or enable it, then redeploy); ``token_required: true`` means the
-    other debug tools need ``NT_DEBUG_TOKEN`` in the MCP server's environment;
-    ``timeout`` with ``Beat`` present means the agent is alive but did not
-    answer this probe (inspect robot stderr and ``/Debug/Resp``).
+    Call this first when debug tools fail or before running code on an unfamiliar
+    robot. It is the only token-exempt debug op, separating
+    ``agent_not_installed`` (no ``/Debug/Beat``), ``token_required: true`` (set
+    ``NT_DEBUG_TOKEN``), and plain ``timeout`` (agent present but silent).
 
-    Reports the agent version, Python version, robot class/module, driver
-    station mode and enabled flag, loop count, uptime, last loop time, agent
-    config. This is a liveness probe,
-    not a watchdog, and it does not prove a specific request ran: it does not
-    claim ``loop_stalled`` itself — that diagnosis comes from the ops that
-    wait for a reply. A large ``namespace_keys`` list is shortened to keep the
-    reply under 60,000 serialized characters, and ``truncated`` then reports
-    it.
+    Returns agent and Python versions, robot class, driver station state, loop
+    timing, and config. It checks loop liveness rather than a specific request,
+    and clips ``namespace_keys`` with ``truncated=True`` under the 60,000-char
+    ceiling.
     """
     if not manager.is_connected():
         return {"connected": False, "error": "NT server disconnected"}
@@ -1773,43 +1708,25 @@ async def nt_debug_run(
         ),
     ] = True,
 ) -> dict:
-    """Execute Python on the robot and return the outcome as structured data.
+    """Run Python in the robot debug agent's persistent namespace.
 
-    Use this instead of publishing command topics: to read live state
-    (``robot.driver.value``), call a subsystem method, or verify a change
-    without redeploying. Code runs in the agent's persistent namespace, seeded
-    with ``robot``, ``wpilib``, ``commands2``, ``ntcore``, ``math``, ``time``
-    and the project's already-loaded top-level modules; anything else must be
-    imported by the code itself.
+    Namespace starts with ``robot``, ``wpilib``, ``commands2``, ``ntcore``,
+    ``math``, ``time``, and loaded top-level project modules. Import anything
+    else in ``code``.
 
-    Response: ``result_repr``, ``stdout``, ``stderr``, ``exception``
-    (``type``/``message``/``traceback``), ``truncated`` and ``logs``. Exceptions
-    are reported, not raised into the robot loop, so a failing command does not
-    stop the robot; result/stdout/stderr are each clipped to 8 KB, and the
-    whole response is held under 60,000 serialized characters.
-    ``clear_logs`` is a convenience: it returns records accumulated before this
-    call (an earlier run's print output, swallowed tracebacks) and empties the
-    ring, while this run's own output stays readable through ``nt_debug_logs``.
-    When those drained records have to be clipped, ``truncated`` becomes true
-    and ``logs_truncated`` marks the log list specifically (``truncated`` alone
-    can also mean result/stdout/stderr were clipped).
+    Returns ``result_repr``, ``stdout``, ``stderr``, ``exception``,
+    ``truncated``, and drained ``logs``. Code exceptions never crash the robot
+    loop. Result, stdout, and stderr clip at 8 KB each, and the whole reply
+    stays under 60,000 characters. ``clear_logs=True`` drains earlier records
+    before executing so this run's output stays readable via ``nt_debug_logs``;
+    log clipping sets both ``truncated`` and ``logs_truncated``.
 
-    Failure ``error`` values describe the transport, not your code:
-    ``agent_not_installed``, ``loop_stalled`` (equal ``Beat`` snapshots without
-    a matching ``/Debug/ActiveRequest``; the cause is inconclusive),
-    ``still_running`` (a matching marker shows handling began, or the ``Beat``
-    snapshot changed without a matching reply), ``unauthorized`` (missing or
-    wrong ``NT_DEBUG_TOKEN``), ``busy`` (another request is still executing),
-    ``not_connected`` (only in a connect/disconnect race; a call made while
-    disconnected returns ``connected: false`` instead), and ``invalid_response`` (a
-    retained ``/Debug/Resp`` value was not a JSON object — a protocol fault;
-    that failure carries no ``hint`` or ``beat_*`` fields, so do not require
-    them). ``request_started`` is true only when the retained marker named this
-    exact request; it proves handling began, not completion. A timeout never
-    means the request did not run: a retained ``Resp`` matching the id is
-    completion, ``request_started`` only proves entry, ``nt_debug_status``
-    measures loop liveness (not a specific request) and logs are supporting
-    clues. Check those before repeating this potentially side-effecting call.
+    Transport failures report ``error`` as ``agent_not_installed``,
+    ``unauthorized``, ``busy``, ``not_connected`` (connect/disconnect race),
+    ``invalid_response`` (non-object ``/Debug/Resp``, no ``hint`` or ``beat_*``),
+    ``still_running``, or ``loop_stalled`` (inconclusive). Check retained
+    ``/Debug/Resp`` for your request id before repeating a side-effecting call;
+    ``request_started`` proves only entry, not completion.
     """
     if not manager.is_connected():
         return {"connected": False, "error": "NT server disconnected"}
@@ -1852,20 +1769,12 @@ async def nt_debug_inspect(
     ] = False,
     timeout_seconds: DebugTimeout = 5.0,
 ) -> dict:
-    """Describe a live robot object before you call it.
+    """Inspect a live object in the ``nt_debug_run`` namespace.
 
-    ``target`` is resolved in the same namespace ``nt_debug_run`` uses, so
-    ``robot``, ``robot.driver`` and ``math.sqrt`` are valid. Returns ``repr``,
-    the fully qualified ``type``, and for callables the ``signature`` and
-    ``doc``; with ``members=True`` also the sorted public attribute names
-    (names only, never values). Use it to confirm a method exists with the
-    signature you expect instead of guessing at a real robot API.
-
-    An unresolvable path is ``unknown_target`` with a message naming the
-    part that failed. Timing out is a transport failure (``loop_stalled``,
-    ``still_running``, ``agent_not_installed``), not a missing target. The
-    whole reply is held under 60,000 serialized characters: a huge ``members``
-    list or docstring is shortened and ``truncated`` becomes true.
+    Returns ``repr``, qualified ``type``, callable ``signature`` and ``doc``,
+    plus sorted public attribute names when ``members=True``. Missing paths
+    return ``unknown_target``; timeouts report transport errors. Long replies
+    clip under 60,000 characters with ``truncated=True``.
     """
     if not manager.is_connected():
         return {"connected": False, "error": "NT server disconnected"}
@@ -1920,31 +1829,17 @@ async def nt_debug_logs(
     ] = False,
     timeout_seconds: DebugTimeout = 2.0,
 ) -> dict:
-    """Read the robot's recent runtime log ring.
+    """Read recent records from the robot debug log ring.
 
-    Two producers write here: output captured by ``nt_debug_run`` (``stdout``
-    and ``stderr`` records) and exceptions the runtime guard swallowed in
-    guarded robot callbacks. This is where a crash that did
-    not kill the robot surfaces, so check it after guarded code misbehaves. Each
-    record carries ``seq``, ``kind``, ``text`` and ``count``; repeated
-    identical tracebacks coalesce into one record with an incrementing
-    ``count`` rather than flooding the ring.
+    Collects captured ``nt_debug_run`` output and exceptions swallowed by the
+    runtime guard. Identical tracebacks coalesce into one record with an
+    incrementing ``count``. The ring holds up to 200 records of 2 KB each.
 
-    ``next_seq`` is the cursor of the newest record; pass it back as ``since``
-    to receive only newer records. ``clear=True`` empties the whole ring after
-    the snapshot, discarding records that ``limit`` did not return, but the
-    cursor keeps increasing, so sequence numbers are never reused. The ring
-    holds at most 200 records of 2 KB each; ``limit`` selects the newest
-    matching ones, and the whole response is held under 60,000 serialized
-    characters. Records that do not fit are dropped from the oldest end and
-    ``truncated`` becomes true, so the newest records always survive a clip.
-
-    An empty ``records`` list means the agent has nothing new, not that the
-    tool failed; transport failures carry ``error`` (``agent_not_installed``,
-    ``loop_stalled``, ``still_running``, ``unauthorized``, and
-    ``invalid_response`` — a retained ``/Debug/Resp`` value was not a JSON
-    object, a protocol fault whose failure carries no ``hint`` or ``beat_*``
-    fields).
+    Pass the returned ``next_seq`` as ``since`` to read only newer entries.
+    ``clear=True`` empties the ring after snapshotting without resetting the
+    sequence counter. Replies stay under 60,000 characters by dropping the
+    oldest records first and setting ``truncated=True``. An empty ``records``
+    list means no new logs; transport failures return ``error``.
     """
     if not manager.is_connected():
         return {"connected": False, "error": "NT server disconnected"}

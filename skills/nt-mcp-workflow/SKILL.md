@@ -9,65 +9,65 @@ metadata:
 
 # nt-mcp-workflow
 
-Investigate an FRC robot issue using the `nt` (NetworkTables) MCP server. The server speaks NT4 and works both **live** (connected to a running RobotPy sim or real robot) and **offline** (replaying a saved `.ndjson` recording).
+Investigate FRC robot issues with the `nt` MCP server. The server speaks NT4 and works live against a running RobotPy sim or real robot, or offline against saved `.ndjson` recordings.
 
 ## When to use this skill
 
-- You need to read, write, or monitor NetworkTables values to diagnose robot behavior.
-- You have a saved NT recording and need to inspect what happened after the fact.
-- The user asks you to tune, debug, or analyze a robot subsystem through telemetry.
-- The user asks you to start listening and implies that later you will analyze results with the user.
-- The behavior is behind code, not telemetry, and you need to inspect or change it on the running robot (live debug channel).
+- Read, write, or watch NetworkTables values to diagnose robot behavior.
+- Inspect a saved NT recording after a match or test run.
+- Tune, debug, or analyze a subsystem from its telemetry.
+- Start a recording now when the user plans to analyze the data with you later.
+- Inspect live object state or run code on the robot through the debug channel when no topic exposes the answer.
 
 ## Choose the investigation mode
 
-| Mode                  | Best for                                                                                                          | See                                |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
-| **Live online**       | A focused, interactive issue (wrong value, single subsystem, real-time inputs).                                   | `references/automated-workflow.md` |
-| **Offline recording** | A broad or transient issue (whole-match forensics, post-event analysis, unreproducible glitch).                   | `references/replay-recording.md`   |
-| **Capture telemetry** | You need a recording of what happened — to feed offline analysis or to keep a capture window out of your context. | `references/recording.md`          |
-| **Live code run**     | The answer is not on a topic: call a method, inspect an object, or execute code without a redeploy.              | `references/automated-workflow.md` |
+| Mode | Best for | See |
+| --- | --- | --- |
+| Live online | Focused, interactive issues like a wrong value, one subsystem, or real-time inputs. | `references/automated-workflow.md` |
+| Offline recording | Broad or transient issues like whole-match forensics, post-event analysis, or a one-off glitch. | `references/replay-recording.md` |
+| Capture telemetry | Saving a test window to disk for offline analysis without filling your context window. | `references/recording.md` |
+| Live code run | Calling a method, inspecting a live object, or testing a small change without redeploying. | `references/automated-workflow.md` |
 
-If neither mode is a perfect fit, use whichever tools best answer the user's question.
+Mix modes freely when a problem sits between them.
 
 ## Capture telemetry
 
-Offline analysis needs a recording. Two ways to produce one, both writing the same NDJSON format:
+Offline analysis starts with a recording. Both capture paths write the same NDJSON format.
 
-- `nt-recorder` CLI — a standalone process that records until stopped; best for long captures, background recording, or capturing before the agent connects. See `references/recording.md` for flags, detached startup on Windows, and shutdown.
-- `nt_start_recording` / `nt_stop_recording` — start immediately, perform the test, then stop to close the file and receive a compact receipt (`recording_id`, `path`, timing, `rows`, `topic_count`, ...) with no sample values. Discover topics with `nt_get_recording_info` and query values with `nt_query_recording` after stopping. Also covered in `references/recording.md`.
+- **Standalone CLI.** `nt-recorder` runs outside the MCP server until you stop it or its timer expires. Use it for long runs, background captures, or recording before an agent connects. See `references/recording.md` for flags, detached Windows startup, and shutdown commands.
+- **MCP recording tools.** `nt_start_recording` starts immediately and returns a handle. Run the test, then call `nt_stop_recording` to close the file and get a value-free receipt with `recording_id`, `path`, timing, `rows`, and `topic_count`. Discover topics with `nt_get_recording_info` and read values with `nt_query_recording` after stopping. Details are in `references/recording.md`.
 
-For a brief inline observation, `nt_sample` returns summary statistics by default, or bounded raw rows with `output="samples"`. The server exposes 20 tools; single and batch access both use `nt_read_topics` / `nt_write_topics`.
+For a short inline check, `nt_sample` returns summary stats by default, or bounded raw rows with `output="samples"`. The server exposes 20 tools. Both single and batch topic access go through `nt_read_topics` and `nt_write_topics`.
 
-Before drawing conclusions from any recording, read `references/analysis-gotchas.md` — the disabled-window, sampling-aliasing, and truncation traps are documented there and have caused real misdiagnoses.
+Read `references/analysis-gotchas.md` before drawing conclusions from a recording. Disabled windows, sampling aliasing, and silent assumptions about truncated data have caused real misdiagnoses.
 
 ## Live debug channel
 
-Reach for `nt_debug_*` instead of topic tools only when topics cannot answer the question:
+Reach for `nt_debug_*` only when topics cannot answer the question.
 
-- The behavior is behind a method call, not a value the robot publishes or consumes.
-- You need live object state (`robot.driver.value`) that no topic exposes.
-- A small code change must be tested without losing the robot state a redeploy would reset.
+- The behavior lives behind a method call rather than a published or subscribed topic.
+- You need live object state such as `robot.driver.value` that no topic publishes.
+- You want to test a small change without losing robot state to a redeploy.
 
-For setting an existing `/SmartDashboard/MCP/*` input or reading published telemetry, stay with `nt_write_topics` / `nt_read_topics`. The debug tools require `debug_agent.py` deployed and enabled on the robot.
+Keep using `nt_write_topics` and `nt_read_topics` for existing `/SmartDashboard/MCP/*` inputs and normal telemetry. The debug tools require `debug_agent.py` deployed and enabled on the robot.
 
-Order: `nt_debug_status` -> `nt_debug_inspect` -> `nt_debug_run` / `nt_debug_logs`. `nt_debug_run` replaces writing `/Debug/Cmd` by hand: it executes code and returns a structured result. The code runs in memory only and dies with the robot process.
+Run them in order: `nt_debug_status`, then `nt_debug_inspect`, then `nt_debug_run` or `nt_debug_logs`. `nt_debug_run` replaces hand-writing `/Debug/Cmd` by running Python and returning structured output. Everything runs in memory only and disappears when the robot process restarts.
 
-Failure vocabulary to recognise in `error`:
+Watch for these codes in `error`:
 
-| Error                 | Meaning                                                      | Action                                                                      |
-| --------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------- |
-| `agent_not_installed` | No `/Debug/Beat`; the agent is absent or disabled.           | Vendor `debug_agent.py`, wire it into `robot.py`, redeploy.                 |
-| `unauthorized`        | Token missing or different.                                  | Make the robot token and the MCP server's `NT_DEBUG_TOKEN` match.           |
-| `loop_stalled`        | `Beat` snapshots equal and no `ActiveRequest` named the request; inconclusive. | A retained `/Debug/Resp` matching the id is completion; `request_started` only proves entry; status/logs are clues. Restart only after confirming the loop is stuck. |
-| `still_running`       | A matching `ActiveRequest` (entry) or changed `Beat`; completion unknown. | Do not resend a `run`; a retained `/Debug/Resp` matching the id is completion. |
-| `request_too_large`   | The JSON request exceeded the 640 KB transport ceiling.      | Shorten the code: escaping quotes, backslashes, control characters or non-ASCII text inflates the payload. |
-| `invalid_response`    | A retained `/Debug/Resp` value was not a JSON object.        | Protocol fault, not an absent agent; no `hint`/`beat_*` fields are present. |
+| Error | Meaning | Action |
+| --- | --- | --- |
+| `agent_not_installed` | No `/Debug/Beat` topic. The agent is missing or disabled. | Vendor `debug_agent.py`, wire it into `robot.py`, and redeploy. |
+| `unauthorized` | Token is missing or does not match. | Match the robot token with `NT_DEBUG_TOKEN` in the MCP server environment. |
+| `loop_stalled` | `Beat` snapshots matched and no `ActiveRequest` named this request. Cause is inconclusive. | Check for a retained `/Debug/Resp` matching the id to prove completion. `request_started` proves only entry, and status or logs are clues. Restart only after confirming the loop is stuck. |
+| `still_running` | A matching `ActiveRequest` or a changed `Beat` appeared, with completion unknown. | Do not resend a `run`. Look for a retained `/Debug/Resp` matching the id. |
+| `request_too_large` | The JSON request exceeded the 640 KB ceiling. | Shorten the code. Escaping quotes, backslashes, control characters, or non-ASCII text inflates the payload. |
+| `invalid_response` | Retained `/Debug/Resp` was not a JSON object. | Treat this as a protocol fault, not a missing agent. No `hint` or `beat_*` fields appear. |
 
-`busy` means another request is executing. Every debug tool checks the connection first: when the NT client is not connected they return `{"connected": false, "error": "NT server disconnected"}`, so call `nt_connect` in that case. The `not_connected` code itself appears only in a connect/disconnect race. See `references/automated-workflow.md` for the full workflow and limits.
+`busy` means another request is still running. Every debug tool checks the NT link first and returns `{"connected": false, "error": "NT server disconnected"}` when offline, so call `nt_connect` first. `not_connected` appears only during a connect or disconnect race. See `references/automated-workflow.md` for the full flow and limits.
 
-## Other
+## Other setup
 
-Connecting live to a **real robot** (rather than the sim) requires a two-adapter network setup with static routing. If you encountered relevant problems, see `references/network-setup.md`.
+Live connections to a real robot need a two-adapter network setup with static routing so your laptop keeps internet access. See `references/network-setup.md`.
 
-If the nt mcp server is not installed and the user want to install it, see `references/installation.md`
+If the user has not installed `nt-mcp-server` yet, see `references/installation.md`.

@@ -1,69 +1,61 @@
 # Analysis gotchas
 
-Lessons learned the hard way during the team-8326 MK4i swerve steering investigation. These are observations from a real robot, not generic NetworkTables documentation. Your robot may behave differently.
+We learned these lessons the hard way during the team-8326 MK4i swerve steering investigation. They come from real robot failures rather than generic NetworkTables docs, so check whether your robot behaves the same way.
 
 ## NDJSON recording shape
 
-Every recording line is a three-column JSON object:
+Each recording line is a JSON object:
 
 ```json
 {"time": 1.234, "topic": "/SmartDashboard/Pose X", "value": 1.5}
 ```
 
-- `time`: float, NT4 timestamp in seconds.
-- `topic`: string, the full topic path including any prefix.
-- `value`: any JSON-serializable value (bool, int, float, string, list, dict).
+- `time` is a float NT4 timestamp in seconds.
+- `topic` is the full topic path including any prefix.
+- `value` is any JSON-serializable bool, int, float, string, list, or dict.
 
-There are no headers, no schema version field, and no metadata rows. The file is pure NDJSON.
+Newer recordings also include a wall-clock `capture_time` field and a sibling `.meta.json` sidecar. The `.ndjson` file itself stays pure NDJSON with no headers or metadata rows.
 
 ## 1. Keys carry the `/SmartDashboard/` prefix
 
-When values are published through `wpilib.SmartDashboard.putNumber(...)` (or `putString`, `putBoolean`, etc.), the topic name in NetworkTables includes the `/SmartDashboard/` prefix. A call like `SmartDashboard.putNumber("Pose X", 1.5)` creates the topic `/SmartDashboard/Pose X`, not `/Pose X`.
+Calling `wpilib.SmartDashboard.putNumber("Pose X", 1.5)` publishes `/SmartDashboard/Pose X`, not `/Pose X`. The same applies to `putString`, `putBoolean`, and the rest of the SmartDashboard API.
 
-When filtering recordings or writing prefix lists, account for this. A prefix of `/SmartDashboard/` captures everything published through SmartDashboard. A prefix of `/` captures everything.
+Account for that prefix whenever you write prefix filters. `/SmartDashboard/` captures everything sent through SmartDashboard, while `/` matches every topic. During our investigation we first searched without the prefix and got empty results.
 
-This caught us during the investigation: we initially searched for topic names without the prefix and found nothing.
+## 2. Disabled windows look like stalls
 
-## 2. Disabled windows are misleading
+When a robot enters disabled mode, default commands stop running. Subsystem `stop()` methods zero motor outputs, and encoders freeze at their last reading while telemetry keeps streaming.
 
-When a robot enters disabled mode, the default command does not run. The `stop()` method on subsystems zeroes motor outputs, and encoders freeze at their last position. The telemetry still streams: encoder values sit at a constant number, motor outputs sit at zero.
+A segment with flat encoder readings and zero motor output is a disabled window, not a mechanical stall. Before concluding that wheels settled at some angle, verify that `Turn Output != 0`. If output is zero, the motor stopped trying to move and the encoder simply shows where `stop()` ran.
 
-If you see a recording segment where encoder values are constant and motor outputs are zero, that is a disabled window, not a mechanical stall. Any conclusion like "the wheels settled at X degrees" must be checked against `Turn Output != 0`. If the output is zero, the motor was not trying to move. The encoder position at that point is the position where `stop()` was called, not where the wheel naturally settled.
+During the MK4i investigation, we misread a disabled window as steering stuck at a fixed angle. The encoder was frozen, not stalled.
 
-During the MK4i investigation, we initially misread a disabled window as evidence that the steering was stuck at a fixed angle. The encoder was frozen, not stalled.
+## 3. Slow sampling aliases the control loop
 
-## 3. Slow sampling aliases the fast control loop
+The robot control loop runs at 50 Hz, a 20 ms period. Our recorder sampled at 20 Hz, a 50 ms period, catching roughly one of every 2.5 control cycles. Fast oscillations, quick corrections, and error sign flips get aliased into lower frequencies and distorted amplitudes.
 
-The robot's control loop runs at 50 Hz (20 ms period). The recording sample rate was 20 Hz (50 ms period). At this ratio, the recorder captures roughly one out of every 2.5 control cycles. Fast dynamics (oscillations, rapid corrections, sign changes in error) are aliased: they appear in the recording at a lower frequency and with distorted amplitudes.
+Derivative checks break down under aliasing. A test like `sign(error) == sign(deltaEncoder)` can fail simply because the recorder missed the cycle where the sign flipped. Trust magnitude evidence, such as whether the encoder reaches the target at all, and travel evidence, such as whether the wheel sweeps a full revolution or bounces back.
 
-Derivative-based tests are especially unreliable under aliasing. A test like `sign(error) == sign(deltaEncoder)` can fail spuriously because the recorder missed the control cycle where the sign flipped. Prefer magnitude evidence (does the encoder reach the target value at all?) and one-way-travel evidence (does the wheel sweep a full revolution, or does it bounce back?).
-
-During the MK4i investigation, sign correlation tests gave contradictory results until we switched to checking encoder range and direction-of-travel instead.
+During the MK4i investigation, sign-correlation checks contradicted each other until we switched to encoder range and direction of travel.
 
 ## 4. Both NT3 and NT4 ports may be open
 
-FRC robots often have both NT3 (port 1735) and NT4 (port 5810) servers running simultaneously. The `nt-mcp-server` and `nt-recorder` both default to port 5810 (NT4). If you are connecting to a real robot and getting no data, verify you are hitting port 5810, not 1735.
+FRC robots often run NT3 on port 1735 alongside NT4 on port 5810 for legacy dashboard support. Both `nt-mcp-server` and `nt-recorder` default to port 5810 and speak NT4. If you connect to a real robot and receive nothing, check that you targeted port 5810 instead of 1735.
 
-The NT4 protocol is the current standard and is what these tools speak. The NT3 port is there for legacy dashboard compatibility.
+## 5. Never read an active recording
 
-## 5. Never read a recording an active recorder is still writing
+The offline reader functions (`get_history`, `subscribe_offline`, `list_recordings`) have no writer detection. They open the file and read whatever is on disk. Reading while a `Recorder` still appends lines exposes half-written lines and a growing file, causing JSON parse errors or silently incomplete results.
 
-The offline reader functions (`get_history`, `subscribe_offline`, `list_recordings`, etc.) have no writer-detection. They open the file, read what is there, and return. If a `Recorder` process is still appending lines, the reader may see a partial file: some lines are fully written, others are mid-write, and the file size is still growing.
+The MCP tools `nt_get_recording_info` and `nt_query_recording` refuse recordings managed by the same MCP server, though they cannot detect an external CLI recorder. Always stop the recorder before reading its file. If you started a detached CLI recorder on Windows, run the stop command first.
 
-The MCP tools `nt_get_recording_info` and `nt_query_recording` reject active recordings managed by that MCP server. This does not detect a separate CLI recorder, which must be stopped before analysis.
-
-This can produce truncated results, JSON parse errors, or silently incomplete data. Always stop the recorder before reading its output file. If you are using the detached-on-Windows pattern, run the stop command first.
-
-This is documented in the source at `nt_recorder.py` and was a real failure mode during the investigation: an agent tried to analyze a recording while the recorder was still running and got garbled results.
+We hit this directly during testing when an agent analyzed a live recording and got garbled data.
 
 ## 6. Truncation is explicit
 
-When a tool returns a subset of the available data, it says so. The response includes:
+Whenever a tool returns a subset of the matching data, the response says so:
 
-- `truncated` (bool): true when more data exists than was returned.
-- `rows` (int): number of rows actually returned.
-- `total_rows` (int): total number of matching rows in the recording (only present when truncation metadata is enabled).
+- `truncated` is true when more data exists than the tool returned.
+- `rows` is the number of rows returned.
+- `total_rows` is the total number of matching rows in the recording when metadata is enabled.
 
-Never treat a clipped series as complete. If `truncated` is true, you are looking at a subset. Narrow your prefix, reduce the time window, or increase the row budget to see more.
-
-During the investigation, we initially assumed a 500-row response was the full dataset. It was not. The `truncated` flag was there; we missed it.
+Never treat a clipped series as the full story. If `truncated` is true, narrow your prefix, shorten the time window, or raise the row budget. During our investigation we treated a 500-row response as complete and missed the `truncated` flag right in front of us.

@@ -1,16 +1,11 @@
-"""Vendor the robot-side debug agent into a robot project.
-
-``nt-mcp-server`` ships the canonical ``debug_agent.py``; the robot project
-needs a copy at its root, next to ``robot.py``, committed like any other source
-file and deployed by the normal ``robotpy deploy``. Nothing is ever installed on
-the roboRIO by this server.
+"""Copy the canonical ``debug_agent.py`` into a robot project root.
 
 Usage::
 
     uv run nt-debug-install --project ./my-robot
-    uv run nt-debug-install --project ./my-robot --check   # CI drift check
+    uv run nt-debug-install --project ./my-robot --check
 
-Exit codes: 0 success/up to date, 1 refused or drifted or IO failure.
+Exit codes: 0 on success or match, 1 on refusal, drift, or I/O error.
 """
 
 from __future__ import annotations

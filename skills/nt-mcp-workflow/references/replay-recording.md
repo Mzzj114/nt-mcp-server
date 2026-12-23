@@ -1,30 +1,30 @@
 # Offline recording workflow
 
-Use this workflow for a saved `.ndjson` recording, including transient issues or post-test analysis. Live NT is not required.
+Use this workflow to inspect a saved `.ndjson` recording for transient bugs or post-test analysis. No live NT connection is needed.
 
-Recordings are stored on the MCP server host in `NT_RECORDINGS_DIR` (default `./recordings`). Each line is `{"time": float, "topic": str, "value": jsonable}`. New files have a sibling `.meta.json` timing sidecar.
+The MCP server host reads recordings from `NT_RECORDINGS_DIR`, defaulting to `./recordings`. Each line holds `{"time": float, "topic": str, "value": jsonable}`, and newer files add per-event `capture_time` plus a sibling `.meta.json` timing sidecar.
 
 ## 0. Produce a recording
 
-- `nt-recorder` CLI records until stopped or `--duration` elapses.
-- `nt_start_recording(prefixes=[...])` returns an ID immediately. Perform the test, then `nt_stop_recording(recording_id)` closes the file and returns its receipt without sample values.
+- Run the `nt-recorder` CLI until stopped or until `--duration` expires.
+- Call `nt_start_recording(prefixes=[...])` to get an id immediately, run the test, then call `nt_stop_recording(recording_id)` to close the file and get a value-free receipt.
 
-Stop the recording before analysis. Reuse the receipt's ID; discovery is unnecessary when the ID is already known. See `references/recording.md`.
+Always stop the recording before querying it. Reuse the id from the receipt instead of listing files again. See `references/recording.md`.
 
 ## 1. Discover telemetry
 
-Search robot code for `SmartDashboard`, `NetworkTables` and `Field2d` to understand topic meanings and the expected behavior. Topic names published through SmartDashboard include `/SmartDashboard/`.
+Search robot code for `SmartDashboard`, `NetworkTables`, and `Field2d` to see what each topic means and what values to expect. Anything published through `SmartDashboard` starts with `/SmartDashboard/`.
 
 ## 2. Inspect the recording
 
-1. `nt_list_recordings` finds available files, newest first, when the ID is unknown.
-2. `nt_get_recording_info(recording_id=...)` returns duration, `total_samples`, `topic_count` and sorted `topics`. Optional `prefix`, `regex` and `wildcard` filters are ANDed for topic discovery; `topic_limit` defaults to 100 (maximum 1000). The overview still describes the whole file. `matching_topic_count`, `topics_returned` and `topics_truncated` report filtered discovery and clipping.
+1. Call `nt_list_recordings` to list files newest first when you do not have an id.
+2. Call `nt_get_recording_info(recording_id=...)` to read duration, `total_samples`, `topic_count`, and sorted `topics`. Pass `prefix`, `regex`, or `wildcard` to narrow topic discovery; those filters AND together, and `topic_limit` defaults to 100 with a maximum of 1000. The top-level counts still cover the entire file, while `matching_topic_count`, `topics_returned`, and `topics_truncated` report filter matches and clipping.
 
-`capture_duration_seconds` is actual capture time. `event_span_seconds` is the span of NT timestamps, possibly including older immediate values. Legacy files without sidecars report `duration_source="event_span"`.
+`capture_duration_seconds` measures actual capture time. `event_span_seconds` spans NT timestamps and can include older immediate values. Legacy files without sidecars fall back to event span and report `duration_source="event_span"`.
 
 ## 3. Query samples or summaries
 
-`nt_query_recording` handles both single-topic history and multi-topic reads:
+`nt_query_recording` handles single-topic history and multi-topic reads:
 
 ```python
 nt_query_recording(
@@ -35,23 +35,25 @@ nt_query_recording(
 )
 ```
 
-Select with exact `topics`, `prefixes`, `regex` or `wildcard`. Entries within a list are ORed; selector kinds are ANDed. At least one selector is required. A bare `prefixes=["/"]` is refused unless another selector narrows it.
+Select topics with exact `topics`, `prefixes`, `regex`, or `wildcard`. Entries in one list OR together, and different selector kinds AND together. You must supply at least one selector, and bare `prefixes=["/"]` fails unless paired with a narrowing selector.
 
-Both output modes return `{recording_id, topics, rows, total_rows, truncated}`. `topics` is keyed by topic name:
-- `output="samples"` (default) returns timestamp/value rows.
+Both modes return `recording_id`, `topics` keyed by topic name, `rows`, `total_rows`, and `truncated`:
+
+- `output="samples"` is the default and returns timestamp and value rows.
 - `output="summary"` returns statistics over retained rows, including count and last value.
 
-Window and bound the query with:
-- `start` (inclusive) and `end` (exclusive), using the recording's NT event timestamps.
-- `last_seconds`, relative to the latest NT event timestamp, not wall-clock capture end.
-- `sample_interval`, keeping at most one sample per N seconds per topic.
-- `limit`, retaining at most N events per topic (default 1000, maximum 5000).
-- `max_rows`, retaining at most N events across all topics (default/maximum 5000).
+Window and cap the query with these parameters:
 
-The 60,000-character ceiling applies to samples and summaries. `total_rows` counts matching events before limits and decimation; `rows` reports retained events. If `truncated` is true, the results are a subset. Narrow the selectors or time window before drawing conclusions. See `references/analysis-gotchas.md`.
+- `start` is inclusive and `end` is exclusive on the selected time basis, defaulting to NT event timestamps.
+- `last_seconds` counts back from the latest NT event timestamp rather than wall-clock capture end when using `time_basis="event"`.
+- `sample_interval` keeps at most one sample per N seconds per topic.
+- `limit` keeps at most N events per topic, defaulting to 1000 with a maximum of 5000.
+- `max_rows` caps total retained events across all topics at 5000 by default and maximum.
 
-Omitting the recording ID selects the most recently modified file and returns its resolved ID. Pin that ID for subsequent queries so a newer recording does not change the dataset.
+Both sample and summary responses obey the 60,000-character ceiling. `total_rows` counts matching events before limits and decimation, while `rows` counts what survived. If `truncated` is true, you are seeing a subset; narrow the selectors or time window before drawing conclusions. See `references/analysis-gotchas.md`.
+
+Omitting `recording_id` picks the most recently modified file and returns its resolved id. Pin that id on follow-up queries so a new recording does not switch the file out from under you.
 
 ## 4. Wrap up
 
-Summarize findings with specific time windows or topic values and propose any follow-up test supported by the evidence.
+Summarize your findings with concrete time windows and topic values, then propose any follow-up test that the data supports.

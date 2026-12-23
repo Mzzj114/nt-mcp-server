@@ -1,52 +1,20 @@
-"""Protocol client for the robot-side debug agent.
+"""Client half of the robot debug protocol over NetworkTables.
 
-The agent answers JSON requests on ``<prefix>/Req`` with JSON on
-``<prefix>/Resp`` and advances ``<prefix>/Beat`` once per robot loop. This
-module owns the client half: process-unique request ids, request/response
-correlation, and the diagnosis that turns silence into an actionable answer.
-It deliberately contains no FastMCP code; the tools delegate here.
+Sends JSON requests on ``<prefix>/Req``, waits for correlated JSON replies on
+``<prefix>/Resp``, and diagnoses timeouts using ``<prefix>/Beat`` and
+``<prefix>/ActiveRequest``. Contains no FastMCP imports.
 
-A timeout is never reported bare. The client takes a ``Beat`` baseline before
-writing the request and compares it after the wait, and reads the retained
-``ActiveRequest`` marker the agent publishes while handling a request:
+Timeout diagnosis:
+- ``ActiveRequest`` matches this id -> ``still_running`` with ``request_started=True``
+- No ``Beat`` topic -> ``agent_not_installed``
+- ``Beat`` advanced -> ``still_running``
+- ``Beat`` unchanged without a match -> ``loop_stalled`` (inconclusive, since a
+  long request blocks the same thread that advances ``Beat``)
 
-=========================================  ====================================
-Observation                               Response ``error``
-=========================================  ====================================
-``ActiveRequest`` names this request      ``still_running`` (handling began)
-no ``Beat`` value at all                  ``agent_not_installed``
-``Beat`` changed between snapshots        ``still_running``
-``Beat`` snapshots equal, no match        ``loop_stalled`` (inconclusive)
-=========================================  ====================================
-
-The failure carries ``request_started`` (a boolean, true only for the exact
-match above) instead of echoing the marker's raw value, which may be arbitrary
-foreign data.
-
-``loop_stalled`` keeps its historical code name but is no longer a claim that
-the loop is dead: executing a request blocks the same thread that advances
-``Beat``, so equal snapshots are indistinguishable from a long op. A missing
-marker (an older agent) or a marker naming another request is an observation
-only. A matching marker proves the request *entered* handling, not that it is
-still executing or that it will finish. No timeout is a reason to resend a
-potentially side-effecting request. For completion, a retained ``Resp`` reply
-whose id matches is evidence; ``request_started`` only proves entry,
-``nt_debug_status`` measures loop liveness (not a specific request) and logs
-are supporting clues.
-
-Just before a diagnosis is returned, an already-published ``Resp`` is read once
-and accepted only if its id matches and its timestamp is newer than the
-pre-write snapshot; the reply may land just after the wait expired.
-
-``status`` is the exception: it only distinguishes an absent agent from a
-plain ``timeout``, so a short status probe does not claim the loop is blocked.
-A retained, non-empty ``Resp`` value that is not a JSON object is reported as
-``invalid_response`` instead of being folded into a loop diagnosis.
-
-Every return value carries ``connected``, ``op``, ``id``, ``state`` and
-``duration_ms``; failures also carry ``error`` and ``message`` and, when the
-wait timed out, ``elapsed_seconds`` (advisory — the first read of a
-never-published topic can take longer than the requested timeout).
+``status`` skips stall diagnosis and returns only ``agent_not_installed`` or
+``timeout``. A non-object retained ``Resp`` returns ``invalid_response``. Every
+response includes ``connected``, ``op``, ``id``, ``state``, and ``duration_ms``;
+timeouts also report advisory ``elapsed_seconds``.
 """
 
 from __future__ import annotations
@@ -92,32 +60,15 @@ ERROR_UNKNOWN_OP = "unknown_op"
 ERROR_TIMEOUT = "timeout"
 ERROR_NOT_CONNECTED = "not_connected"
 
+# Covers the full JSON payload; escaping can inflate source text up to ~6x.
 MAX_REQUEST_BYTES = 640 * 1024
 
-# The ceiling covers the whole JSON payload, including the code string: JSON
-# escaping can inflate quotes, backslashes, control characters and non-ASCII
-# text by up to ~6x, so an escape-heavy payload hits this limit first and is
-# reported as ``request_too_large``.
-
-# A random per-process session prefix plus a counter. The prefix is random
-# rather than clock-derived because two servers starting in the same
-# millisecond (or across a clock step) must not mint the same ids: a colliding
-# id could otherwise be answered by a retained reply from the earlier server.
+# Random per-process prefix prevents id collisions across simultaneous servers.
 _SESSION_PREFIX = uuid.uuid4().hex[:12]
 _REQUEST_COUNTER = itertools.count(1)
 
-# One lock per running event loop, shared by every ``DebugClient`` in this
-# process: the agent reads only the latest retained ``/Debug/Req`` value, so
-# two concurrent writes would silently discard the earlier request and leave
-# its caller waiting for a reply that can never come. Keyed by loop because a
-# lock created at import binds to whatever loop existed then. ``asyncio.Lock``
-# caches its loop, so each entry keeps that loop alive: this holds one lock
-# per event loop the process ever creates, not one per live loop. Production
-# uses a single loop; the test suite creates a fresh loop per case, so the
-# retained (closed) loops are a test-runtime cost, not a production leak. This
-# serializes within one MCP server process/event loop; two separate processes
-# driving the same robot can still collide, which is a documented operating
-# rule, not something this transport can guarantee.
+# One lock per event loop serializes /Debug/Req writes inside this process.
+# Separate processes driving the same robot can still collide.
 _REQUEST_LOCKS: weakref.WeakKeyDictionary[Any, asyncio.Lock] = (
     weakref.WeakKeyDictionary()
 )
@@ -234,9 +185,7 @@ class DebugClient:
         mode: str,
     ) -> dict:
         started = time.perf_counter()
-        # Queueing for the channel and waiting for the reply share one
-        # deadline: a tool promises at most ``timeout`` seconds end to end,
-        # so time spent behind another request is not handed back to the wait.
+        # Lock acquisition and reply wait share one end-to-end deadline.
         deadline = started + timeout
         request_id = self.next_request_id()
         connected = self.manager.is_connected()
@@ -250,29 +199,16 @@ class DebugClient:
                 started=started,
             )
 
-        # Start the topics-only subscription before the wait so asynchronous
-        # topic announcements (the retained ActiveRequest marker) are in the
-        # store by the time a timeout diagnosis asks ``get_info`` about them.
+        # Prime the topic store so get_info sees retained markers on timeout.
         self.manager.ensure_topic_store()
 
         payload, problem, problem_code = self._encode(request_id, op, args)
         if problem is not None:
             return self._failure(base, problem_code, problem, started=started)
 
-        # A retained ``Resp`` must never answer this request. Remember its
-        # timestamp and require a strictly newer snapshot below; the id alone
-        # cannot do that if a previous server minted the same id.
-        #
-        # Everything from the Beat baseline to the diagnosis is one critical
-        # section: only one request may be in flight, because the agent keeps
-        # just the latest retained ``Req`` value. The baseline is taken here,
-        # not before the lock, so a request that queued behind a long one
-        # measures the loop over its own wait rather than a stale window.
-        #
-        # Waiting for the channel counts against this request's own timeout: a
-        # 2 s status probe must not spend 10 s queueing behind a long run and then
-        # another 2 s waiting, which would contradict the tool's timeout. A
-        # request that cannot get the channel in time reports ``busy``.
+        # Serialize baseline, write, wait, and diagnosis under one lock since
+        # the agent reads only the latest retained /Debug/Req value. Wait time
+        # for the lock counts against ``timeout``, reporting ``busy`` on expiry.
         lock = _request_lock()
         acquired = False
         try:
@@ -339,11 +275,8 @@ class DebugClient:
                 )
 
             beat_after, _ = await self.manager.get_value_with_time(self._beat_topic)
-            # An exact marker match is positive evidence that the agent began
-            # handling this request; it never proves completion or that the
-            # loop is still executing it. ``get_info`` is a pure store read, so
-            # an older agent without the topic costs no blocking value lookup
-            # on the timeout path.
+            # Check ActiveRequest only if already announced, avoiding extra
+            # blocking lookups against older agents without that topic.
             request_started = False
             if mode == "request":
                 if await self.manager.get_info(self._active_topic) is not None:
@@ -353,11 +286,7 @@ class DebugClient:
                     request_started = (
                         isinstance(active, str) and active == request_id
                     )
-                # The reply may have landed just after the wait expired. A
-                # retained Resp whose id matches *and* whose timestamp is newer
-                # than the pre-write snapshot is completion. Read it only when
-                # the topic is already published, so an absent/older agent does
-                # not add a blocking value lookup to the timeout path.
+                # Catch a reply that landed right after wait_for_value expired.
                 if await self.manager.get_info(self._resp_topic) is not None:
                     late_value, late_time = await self.manager.get_value_with_time(
                         self._resp_topic
@@ -468,18 +397,12 @@ class DebugClient:
         timeout: float,
         request_started: bool = False,
     ) -> tuple[str, str, str]:
-        """Name why no matching response arrived.
+        """Classify a timeout into ``(code, message, hint)``.
 
-        ``Beat`` snapshots alone cannot distinguish a blocked loop from a long
-        op: the loop thread is also blocked while it executes a request.
-        ``request_started`` is true only when the retained ``ActiveRequest``
-        named this exact request when the wait expired. That proves handling
-        began -- not that the loop is still executing it now, and not that the
-        reply will arrive -- and it is checked before the absent-``Beat``
-        branch. A missing or different marker is an observation only, so the
-        legacy codes stay unchanged in that case. No timeout here is grounds
-        for resending a request that may have taken effect: callers are told to
-        check for completion first.
+        Checks ``request_started`` before absent ``Beat``. Unchanged ``Beat``
+        returns ``loop_stalled`` as an inconclusive diagnosis because a long
+        request blocks the same thread. Callers are advised to verify completion
+        via ``Resp`` before retrying.
         """
         beat = self._beat_topic
         check_first = (

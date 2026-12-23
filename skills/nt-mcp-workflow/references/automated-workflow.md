@@ -1,22 +1,22 @@
 # Automated live workflow
 
-Use this workflow for focused, interactive investigations where you can control the robot or sim through NetworkTables in real time. Examples: tuning a PID, verifying a sensor value, or driving a single subsystem through a test routine.
+Use this workflow for focused, interactive debugging where you control the robot or sim over NetworkTables in real time. Good fits include tuning a PID, checking a sensor reading, or driving one subsystem through a test routine.
 
 ## 1. Discover the telemetry
 
-Search the codebase for `SmartDashboard`, `NetworkTables`, and `Field2d` to find which topics the robot publishes or subscribes to. Common targets:
+Search the robot codebase for `SmartDashboard`, `NetworkTables`, and `Field2d` to see what topics the code already publishes or reads. Typical targets include:
 
 - `subsystems/swerve_drive.py` publishing `/SmartDashboard/Swerve/Pose X`, `/SmartDashboard/Swerve/Pose Y`, `/SmartDashboard/Swerve/Pose Theta`, and a `Field2d` at `/SmartDashboard/Field`.
-- Subsystems publishing encoder counts, voltages, setpoints, motor currents, etc.
+- Subsystems publishing encoder counts, voltages, setpoints, and motor currents.
 
-If the existing telemetry is not enough to observe or control the behavior you are debugging, create a dedicated testing branch and add fields:
+If existing telemetry does not expose or control what you need, cut a dedicated testing branch and add temporary topics:
 
-- **Read-only diagnostics**: extra `putNumber` / `putBoolean` / `putStringArray` calls so the behavior is visible.
-- **Writable controls**: fields the MCP can set to operate the robot. Place these under a `/MCP` prefix, for example `/SmartDashboard/MCP/testArm/targetAngle`, `/SmartDashboard/MCP/testMotor/run`, so they are easy to find and clearly separated from production telemetry.
+- **Read-only diagnostics.** Add `putNumber`, `putBoolean`, or `putStringArray` calls to expose internal state.
+- **Writable controls.** Add inputs under a `/MCP` prefix, such as `/SmartDashboard/MCP/testArm/targetAngle` or `/SmartDashboard/MCP/testMotor/run`, so test controls stay separate from production telemetry.
 
 ## 2. Bring up the NT source
 
-- **RobotPy sim**: Start it detached so it does not block your tool calls. In PowerShell, use `Start-Process` instead of a foreground launch:
+- **RobotPy sim.** Launch it detached so it never blocks your tool calls. In PowerShell, use `Start-Process`:
 
   ```powershell
   .venv\Scripts\activate
@@ -24,91 +24,90 @@ If the existing telemetry is not enough to observe or control the behavior you a
       -WorkingDirectory "D:\Program\Hardware\try-robotpy"
   ```
 
-- **Real robot**: The user must connect the cable or Wi-Fi so you can reach the roboRIO, while a second adapter keeps the internet connection — see `references/network-setup.md` for the two-adapter setup and static routing. Confirm the team number or IP before connecting.
+- **Real robot.** Have the user connect ethernet or Wi-Fi to the roboRIO while a second adapter keeps internet access. See `references/network-setup.md` for two-adapter routing. Confirm the team number or IP before connecting.
 
-Wait a few seconds for the robot/sim to boot, then proceed with the chosen workflow reference.
-
+Give the sim or robot a few seconds to boot before connecting.
 
 ## 3. Connect and inspect
 
-1. `nt_connect` — start the NT4 client. Defaults to `127.0.0.1:5810` for the sim.
-2. `nt_connection_info` — confirm the remote IP and that the link is up.
-3. `nt_list_topics` — list available topics, optionally filtered by `prefix`.
-4. `nt_get_topic_info` — inspect a topic's type and properties before writing, so you know whether it is a `double`, `string`, `double[]`, etc.
-5. `nt_read_topics(topics=[...])` — read current values, including a single topic. Values are keyed by topic.
+1. Call `nt_connect` to start the NT4 client. It defaults to `127.0.0.1:5810` for the local sim.
+2. Call `nt_connection_info` to confirm the remote IP and active connection.
+3. Call `nt_list_topics` to see published topics, optionally filtered by `prefix`.
+4. Call `nt_get_topic_info` before writing so you know the exact NT type such as `double`, `string`, or `double[]`.
+5. Call `nt_read_topics(topics=[...])` to read one or more current values, keyed by topic name.
 
 ## 4. Drive and observe
 
-1. `nt_write_topics(updates={...})` — publish inputs such as a `/SmartDashboard/MCP/*` setpoint the robot reads.
-2. `nt_sample` — watch selected telemetry for a fixed duration (up to 60 seconds). Defaults to `output="summary"` (statistics over retained samples); `output="samples"` returns raw timestamp/value rows. Results are under `samples`, keyed by topic.
-   - `limit` caps retained samples per topic (default None); `max_rows` caps the total (default/maximum 5000).
-   - The 60,000-character ceiling applies to both modes. `rows`, `total_rows` and `truncated` report reduction.
-   - Select with `prefixes`, exact `topics`, `regex` or `wildcard`. Entries within a list are ORed; selector kinds are ANDed. A bare `"/"` prefix requires another narrowing selector.
-   - `sample_interval` decimates events; `change_only` skips small numeric changes or unchanged non-numeric values.
+1. Call `nt_write_topics(updates={...})` to publish inputs like a `/SmartDashboard/MCP/*` setpoint.
+2. Call `nt_sample` to watch telemetry for a fixed window up to 60 seconds. It defaults to `output="summary"`, returning stats over retained samples, while `output="samples"` returns raw timestamp and value rows under `samples`, keyed by topic.
+   - `limit` caps retained samples per topic, defaulting to no per-topic cap. `max_rows` caps total rows at 5000 by default and maximum.
+   - Both modes obey a 60,000-character ceiling and report any clipping via `rows`, `total_rows`, and `truncated`.
+   - Select topics with `prefixes`, exact `topics`, `regex`, or `wildcard`. Entries inside one list OR together, and different selector kinds AND together. Bare `"/"` requires a narrowing selector.
+   - `sample_interval` decimates events, and `change_only` skips small numeric changes or unchanged non-numeric values.
    - Example: `nt_sample(topics=["/SmartDashboard/Swerve/Pose X"], duration=3, sample_interval=0.5)`.
 
-   For a human-controlled test, `nt_start_recording` returns immediately. Perform the test, then `nt_stop_recording(recording_id)` closes the file and returns a receipt. Analyze with `nt_get_recording_info` and `nt_query_recording`; see `references/recording.md`.
+   For a human-controlled test, call `nt_start_recording` to return immediately, run the test, then call `nt_stop_recording(recording_id)` to close the file and get a receipt. Analyze the saved file with `nt_get_recording_info` and `nt_query_recording`. See `references/recording.md`.
 
-   For repeated live checks, `nt_start_subscription` opens a bounded buffer, `nt_poll_subscription` reads it, and `nt_stop_subscription` closes it.
+   For repeated live checks, open a bounded buffer with `nt_start_subscription`, read it with `nt_poll_subscription`, and close it with `nt_stop_subscription`.
 
-3. `nt_disconnect` — tear down the connection when finished.
+3. Call `nt_disconnect` when you finish.
 
 ## 5. Use the debug channel when topics are not enough
 
-`nt_write_topics` can only poke topics the robot program already reads, and `nt_read_topics` can only see what it already publishes. Reach for `nt_debug_*` when:
+`nt_write_topics` can touch only topics the robot already reads, and `nt_read_topics` sees only topics it already publishes. Switch to `nt_debug_*` when:
 
-- the behavior you need to test is behind a method call, not a topic;
-- you need live object state that no topic exposes;
-- the change is experimental, and a redeploy/restart would lose the state you are debugging.
+- the behavior sits behind a method call instead of a topic,
+- you need live object state that no topic publishes, or
+- you want to test an experimental change without losing robot state to a redeploy.
 
-Stay with topic tools for setting an existing `/SmartDashboard/MCP/*` input or watching published telemetry. The debug channel needs `debug_agent.py` deployed and enabled on the robot; when it is missing, `nt_debug_status` reports `agent_not_installed`.
+Keep using topic tools for `/SmartDashboard/MCP/*` inputs and published telemetry. The debug channel requires `debug_agent.py` deployed and enabled on the robot. If it is missing, `nt_debug_status` returns `agent_not_installed`.
 
-1. `nt_debug_status` — is the agent present, is `/Debug/Beat` advancing, is a token required? This op is token-exempt, so it answers even when the others cannot.
-2. `nt_debug_inspect(target="robot.driver", members=True)` - confirm the API and signature before calling it.
-3. `nt_debug_run(code="...")` - execute in the agent's persistent namespace and read `result_repr`, `stdout`, `stderr`, `exception` and drained `logs`. This replaces writing a command to `/Debug/Cmd` by hand. Follow with `nt_debug_logs` to see exceptions the runtime guard swallowed in robot code.
-4. Make the permanent edit on the laptop and redeploy. The channel changes nothing on disk, so restarting the process resets every in-memory effect.
+1. Call `nt_debug_status` to check whether the agent is running, `/Debug/Beat` is advancing, and a token is needed. This op is token-exempt, so it answers even when other debug ops fail auth.
+2. Call `nt_debug_inspect(target="robot.driver", members=True)` to verify the API and signature before calling anything.
+3. Call `nt_debug_run(code="...")` to run Python in the agent's persistent namespace and read `result_repr`, `stdout`, `stderr`, `exception`, and drained `logs`. This replaces writing `/Debug/Cmd` manually. Follow up with `nt_debug_logs` to inspect exceptions the runtime guard swallowed.
+4. Make the real edit on the laptop and redeploy. The debug channel changes nothing on disk, so restarting the robot wipes every in-memory change.
 
 ### Failure vocabulary
 
-| `error`               | Meaning                                                     | What to do                                                                       |
-| --------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `agent_not_installed` | No `/Debug/Beat`; the agent is absent or disabled.          | Vendor `debug_agent.py`, wire it into `robot.py`, redeploy.                      |
-| `unauthorized`        | Token missing or different.                                 | Make the robot token and the MCP server's `NT_DEBUG_TOKEN` match.                |
-| `loop_stalled`        | `Beat` snapshots equal and no `ActiveRequest` named the request; inconclusive. | A retained `/Debug/Resp` matching the id is completion; `request_started` only proves entry; status/logs are clues. Restart only after confirming the loop is stuck. |
-| `still_running`       | A matching `ActiveRequest` (entry) or changed `Beat`; completion unknown. | Do not resend a `run`; a retained `/Debug/Resp` matching the id is completion. |
-| `request_too_large`   | The JSON request exceeded the 640 KB transport ceiling.     | Shorten the code: escaping quotes, backslashes, control chars or non-ASCII inflates the payload. |
-| `invalid_response`    | A retained `/Debug/Resp` value was not a JSON object.       | Treat it as a protocol fault, not an absent agent; it carries no `hint`/`beat_*`. |
+| `error` | Meaning | What to do |
+| --- | --- | --- |
+| `agent_not_installed` | No `/Debug/Beat` topic. Agent is absent or disabled. | Vendor `debug_agent.py`, wire it into `robot.py`, and redeploy. |
+| `unauthorized` | Token is missing or mismatched. | Match the robot token with `NT_DEBUG_TOKEN` in the MCP server environment. |
+| `loop_stalled` | `Beat` snapshots matched and no `ActiveRequest` named this request. Inconclusive. | Look for a retained `/Debug/Resp` matching the id to prove completion. `request_started` proves only entry, and status or logs are clues. Restart only after confirming the loop is stuck. |
+| `still_running` | Matching `ActiveRequest` or changed `Beat`. Completion is unknown. | Do not resend a `run`. Look for a retained `/Debug/Resp` matching the id. |
+| `request_too_large` | Encoded JSON request exceeded the 640 KB transport ceiling. | Shorten the code. Escaping quotes, backslashes, control chars, or non-ASCII text inflates size. |
+| `invalid_response` | Retained `/Debug/Resp` was not a JSON object. | Treat as a protocol fault, not a missing agent. No `hint` or `beat_*` fields are present. |
 
-`busy` means another request is still executing. Every debug tool checks the connection first: when the NT client is not connected they return `{"connected": false, "error": "NT server disconnected"}`, so call `nt_connect` in that case. `not_connected` itself appears only in a connect/disconnect race.
+`busy` means another request is still executing. Every debug tool checks the NT link first and returns `{"connected": false, "error": "NT server disconnected"}` when offline, so call `nt_connect` first. `not_connected` appears only during a connect or disconnect race.
 
 ### Limits that change how you run code
 
-- `nt_debug_inspect` resolves and `repr`s live objects with no timeout; a blocking `__repr__` or `__getattr__` stalls the robot loop.
+`nt_debug_inspect` resolves and calls `repr` on live objects with no timeout. A blocking `__repr__` or `__getattr__` stalls the robot loop, so inspect plain data first.
 
 ## 6. Wrap up
 
-1. Summarize the results briefly.
-2. Ask the user to confirm.
-3. If the user approves, you may leave extra files you created (for example, `commands/tune_shooter_pid.py`) for future reference, but restore core files such as `robot.py` to their original state.
-4. Commit and merge the test branch if necessary.
+1. Summarize your findings concisely.
+2. Ask the user to confirm before making permanent changes.
+3. If the user approves, you may keep helper files you added, such as `commands/tune_shooter_pid.py`, while restoring core files like `robot.py` to their original state.
+4. Commit and merge the test branch if needed.
 
 ## Example: tuning a single-motor shooter PID
 
 ### Robot code changes
 
 1. Create a `tune_shooter_pid` command.
-2. In robot periodic, add code to run or stop the command based on `/SmartDashboard/MCP/tuneShooterPID/run` (boolean).
-3. In the command, add code to spin the shooter motor using:
-   - `/SmartDashboard/MCP/tuneShooterPID/target` for the target velocity.
-   - `/SmartDashboard/MCP/tuneShooterPID/P`, `/I`, `/D` for the PID gains.
-4. Add the actual velocity measurement to telemetry, and optionally the error (`target - actual`).
+2. In `robotPeriodic`, run or stop the command from `/SmartDashboard/MCP/tuneShooterPID/run` as a boolean.
+3. Have the command spin the shooter motor using:
+   - `/SmartDashboard/MCP/tuneShooterPID/target` for target velocity,
+   - `/SmartDashboard/MCP/tuneShooterPID/P`, `/I`, and `/D` for PID gains.
+4. Publish actual velocity to telemetry, plus `target - actual` error if helpful.
 
 ### MCP tuning loop
 
 1. Connect to the robot.
-2. Set new P, I, D values and a target velocity.
-3. Start subscribing to the actual velocity topic.
-4. Start the command by setting `/SmartDashboard/MCP/tuneShooterPID/run` to `true`.
-5. Let it run for a few seconds, then set `run` to `false`.
-6. Poll the subscription and review the response.
-7. If more tuning is needed, go back to step 2; otherwise stop and clean up.
+2. Write candidate P, I, D gains and a target velocity.
+3. Start a subscription on the actual velocity topic.
+4. Set `/SmartDashboard/MCP/tuneShooterPID/run` to `true`.
+5. Wait a few seconds, then set `run` to `false`.
+6. Poll the subscription and inspect the response curve.
+7. Repeat from step 2 until tuned, then stop and clean up.

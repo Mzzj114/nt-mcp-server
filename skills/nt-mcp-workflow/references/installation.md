@@ -1,14 +1,14 @@
 # Install the NetworkTables MCP server
 
-The server uses stdio and is normally started by the agent client. 
+The MCP client launches this server over stdio.
 
 ## Prerequisites
 
-- Install [uv](https://docs.astral.sh/uv/).
+Install [uv](https://docs.astral.sh/uv/).
 
-## OpenCode: install from Git
+## OpenCode from Git
 
-Add this to the project's `opencode.jsonc`:
+Add this entry to your project's `opencode.jsonc`:
 
 ```jsonc
 {
@@ -28,23 +28,21 @@ Add this to the project's `opencode.jsonc`:
 }
 ```
 
-Then verify the server:
+Verify the registration:
 
 ```powershell
 opencode mcp list
 ```
 
-OpenCode prefixes the model-facing tool names with the configured server name.
-For example, the server tool `nt_connect` appears as `nt_nt_connect`. This is
-only a client-side namespace; the MCP server still receives `nt_connect`.
+OpenCode prefixes model-facing tool names with the server key, so `nt_connect` appears as `nt_nt_connect`. That prefix exists only on the client side; the server still receives `nt_connect`.
 
 ## Local checkout
 
-To run the checked-out source instead of downloading it from Git, configure
-the server from the repository directory:
+To run from a local clone instead of fetching from Git, point `opencode.jsonc` at the repo command:
 
 ```jsonc
 {
+  "$schema": "https://opencode.ai/config.json",
   "mcp": {
     "nt": {
       "type": "local",
@@ -55,38 +53,32 @@ the server from the repository directory:
 }
 ```
 
-The equivalent manual command is:
+Manual equivalent:
 
 ```powershell
 uv run nt-mcp-server
 ```
 
-Keep this process attached to the MCP client; it communicates over stdin/stdout.
-Do not print diagnostic output to stdout.
+Leave the process attached to the MCP client because it speaks JSON-RPC on stdin and stdout. Never print diagnostic text to stdout.
 
 ## Other clients
 
-The server can also be registered with clients that launch stdio MCP servers. Details may vary due to different clients, but the overall idea is the same.
-For example:
+Any MCP client that launches stdio servers works the same way:
 
 ```powershell
 codex mcp add nt -- uvx --from git+https://github.com/Mzzj114/nt-mcp-server.git nt-mcp-server
 claude mcp add --scope project nt -- uvx --from git+https://github.com/Mzzj114/nt-mcp-server.git nt-mcp-server
 ```
 
-Tool naming and configuration syntax are client-specific, so use the name
-shown by the client after it discovers the server.
+Each client formats tool names and config syntax differently, so use whatever name the client reports after discovery.
 
 ## First live connection
 
-After the server is registered, connect to the simulator or robot with the
-client's exposed `nt_connect` tool. The default simulator target is:
+Once registered, call `nt_connect` to reach the simulator or robot. The simulator defaults are:
 
 ```text
 server_ip=127.0.0.1
 server_port=5810
 ```
 
-For a real robot, use either `team_number` or `server_ip`/`server_port`, not
-both. On a robot network, a second network adapter may be needed to retain
-Internet access; see `network-setup.md`.
+For a real robot, pass either `team_number` or `server_ip` and `server_port`, never both. Keeping internet access while connected to a robot network usually requires a second network adapter; see `network-setup.md`.

@@ -1,6 +1,6 @@
 # Recording NetworkTables
 
-Use `nt-recorder` to capture live NetworkTables data to NDJSON files for offline analysis. The recorder is a standalone CLI, independent of the MCP server. You do not need the MCP server running to record.
+Use `nt-recorder` to save live NetworkTables events to NDJSON files for offline analysis. It is a standalone CLI with no dependency on the MCP server.
 
 ## CLI usage
 
@@ -12,46 +12,46 @@ uv run nt-recorder --prefixes /SmartDashboard/ --output-dir recordings
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--prefixes` | `/` | Topic prefixes to subscribe to. Pass multiple: `--prefixes /SmartDashboard/ /FMSInfo/` |
-| `--output-dir` | `./recordings` | Directory for output files. Created automatically if it does not exist. |
-| `--duration` | None (run forever) | Record for N seconds, then exit cleanly. |
-| `--team` | None | Connect via FRC team number instead of server IP. Mutually exclusive with a non-default `--server-ip`. |
+| `--prefixes` | `/` | Topic prefixes to subscribe to. Pass multiple like `--prefixes /SmartDashboard/ /FMSInfo/`. |
+| `--output-dir` | `./recordings` | Output directory. Created automatically when missing. |
+| `--duration` | None, runs until stopped | Record for N seconds, then exit cleanly. |
+| `--team` | None | Connect via FRC team number instead of server IP. Cannot combine with a non-default `--server-ip`. |
 | `--server-ip` | `127.0.0.1` | NT4 server address. |
 | `--server-port` | `5810` | NT4 server port. |
-| `--identity` | `nt-recorder` | Client identity string reported to the NT4 server. |
-| `--quiet` | off | Suppress status output to stderr. |
+| `--identity` | `nt-recorder` | Client identity string sent to the NT4 server. |
+| `--quiet` | off | Suppress status lines on stderr. |
 
-If both `--team` and a non-default `--server-ip` are passed, the recorder exits with code 1 and prints an error to stderr. The two targeting methods are mutually exclusive.
+Passing both `--team` and a non-default `--server-ip` prints an error to stderr and exits with code 1.
 
 ### Output format
 
-Each line in the `.ndjson` file is a JSON object:
+Each line in the `.ndjson` file is one JSON object:
 
 ```json
 {"time": 1.234, "topic": "/SmartDashboard/Pose X", "value": 1.5}
 ```
 
-Three fields, always present: `time` (float, NT4 timestamp seconds), `topic` (string), `value` (JSON-serializable).
+Every line includes `time` as NT4 seconds, `topic` as the full topic string, and `value` as JSON-serializable data. New recordings also add wall-clock `capture_time` per line and a sibling `.meta.json` sidecar.
 
 ### Filename scheme
 
-Files are named `nt-record-<YYYY-MM-DDTHHMMSSZ>.ndjson`. The timestamp is UTC, colons are stripped so the name is Windows-safe.
+CLI filenames follow `nt-record-<YYYY-MM-DDTHHMMSSZ>.ndjson` in UTC with colons stripped for Windows compatibility.
 
 ### Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Clean exit (duration elapsed, or Ctrl+C / SIGINT) |
-| 1 | Connection failure (could not reach the NT4 server within the timeout) |
-| 2 | Disk or I/O error (write failed, directory not writable, etc.) |
+| 0 | Clean exit after duration elapsed or Ctrl+C / SIGINT. |
+| 1 | Connection failure because the NT4 server did not answer in time. |
+| 2 | Disk or I/O error such as an unwritable directory or failed write. |
 
 ### Environment variable
 
-`NT_RECORDINGS_DIR` sets the default directory for MCP recording and offline tools. When unset they default to `./recordings`. The CLI uses `--output-dir` (default `./recordings`).
+`NT_RECORDINGS_DIR` sets the default folder for the MCP recording and offline tools, falling back to `./recordings`. The CLI uses `--output-dir`, which also defaults to `./recordings`.
 
 ## Running detached on Windows
 
-To record in the background without blocking the agent turn, start the recorder as a hidden process:
+Start the recorder hidden so it runs in the background without blocking your agent turn:
 
 ```powershell
 Start-Process -FilePath ".venv\Scripts\python.exe" `
@@ -61,11 +61,11 @@ Start-Process -FilePath ".venv\Scripts\python.exe" `
   -RedirectStandardError  "recordings\nt_recorder.err"
 ```
 
-The `-PassThru` flag returns a process object you can capture for later reference.
+`-PassThru` returns the process object if you want to store its PID.
 
 ## Stopping a detached recorder
 
-Match the command line to find the right process, then kill it:
+Match the process command line and stop it:
 
 ```powershell
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
@@ -73,15 +73,15 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 ```
 
-This finds any `python.exe` whose command line contains `nt-recorder` and force-stops it. The recorder flushes each NDJSON line as it is written, so partial files are still valid up to the last flushed line.
+The recorder flushes after every NDJSON line, so force-stopping leaves a valid file up through the last flushed event.
 
 ## Stop the recorder between test sessions
 
-A live recorder left running keeps growing the output file and mixes data from different test runs (enabled windows, disabled windows, different tuning configurations). Always stop the recorder before starting a new session. If you are using the detached-on-Windows pattern, run the stop command above before launching a new recorder.
+A stray recorder keeps appending to the file and blends enabled runs, disabled gaps, and different tuning setups into one dataset. Always stop the old recorder before starting a new session.
 
 ## MCP recording lifecycle
 
-`nt_start_recording` starts an NDJSON recording and immediately returns its ID and path. Select with `prefixes`, exact `topics`, `regex` or `wildcard`; list entries are ORed, selector kinds are ANDed. A bare `"/"` prefix is allowed for file capture.
+`nt_start_recording` starts an NDJSON capture and returns its id and path right away. Filter with `prefixes`, exact `topics`, `regex`, or `wildcard`. Entries in one list OR together, and different selector kinds AND together. A bare `"/"` prefix is allowed for file capture.
 
 ```python
 nt_start_recording(prefixes=["/SmartDashboard/"], max_rows=100000)
@@ -89,18 +89,18 @@ nt_start_recording(prefixes=["/SmartDashboard/"], max_rows=100000)
 nt_stop_recording(recording_id="nt-record-...ndjson")
 ```
 
-The start call returns `{connected, recording_id, path, started}` plus capture start time. The stop call closes the file and returns a value-free receipt: `stopped`, `recording_id`, `path`, capture start/end, `capture_duration_seconds`, `event_span_seconds`, `rows`, `topic_count`, bounded `topics`, `topics_truncated` and `truncated`. `duration_seconds` is the actual capture duration. The row cap defaults to 5000 (maximum 1,000,000); reaching it ends capture early and the receipt reports truncation. The stop call still retrieves the final receipt.
+Start returns `connected`, `recording_id`, `path`, `started`, and capture start timestamps. Stop closes the file and returns a value-free receipt with `stopped`, `recording_id`, `path`, capture start and end times, `capture_duration_seconds`, `event_span_seconds`, `rows`, `topic_count`, bounded `topics`, `topics_truncated`, and `truncated`. `duration_seconds` matches actual capture duration. `max_rows` defaults to 5000 and allows up to 1,000,000; hitting the cap stops capture early and marks the receipt truncated, and a later `nt_stop_recording` call still retrieves that final receipt.
 
-MCP recording filenames include a short unique suffix so starts within the same second do not overwrite each other. New recordings also have a sibling `.meta.json` sidecar. Capture duration is measured by the recorder clock; NT event timestamps may include older immediate values, so event span is reported separately.
+MCP filenames add a short unique suffix so two starts within the same second never collide. Every new recording writes a sibling `.meta.json` sidecar. The recorder measures capture duration from its wall clock, while `event_span_seconds` tracks NT event timestamps separately so stale immediate values do not inflate capture duration.
 
-After `nt_stop_recording` reports `stopped: true`, pass its ID to the offline tools. The MCP tools refuse to inspect active recordings managed by the server. The separate CLI recorder must be stopped before its file is read, too.
+Wait until `nt_stop_recording` returns `stopped: true` before calling offline tools with that id. The MCP server refuses to inspect active recordings it owns, and you must also stop any standalone CLI recorder before reading its file.
 
-For a short observation that should return values inline, `nt_sample(duration=3, topics=[...])` returns summary statistics by default. It has no file mode.
+For a short inline capture that returns values directly, use `nt_sample(duration=3, topics=[...])`. It defaults to summary stats and never writes files.
 
 ## Offline analysis
 
-1. `nt_list_recordings` finds available files when you do not already have an ID.
-2. `nt_get_recording_info(recording_id=...)` returns timing, sample counts and bounded topic discovery. Filter names with `prefix`, `regex` or `wildcard`; `topic_limit` defaults to 100.
-3. `nt_query_recording(topics=[...], recording_id=..., output="summary")` queries one or multiple exact topics. Prefix, regex and wildcard queries are supported too. `output="samples"` returns raw rows and is the default.
+1. Call `nt_list_recordings` when you need to find a recording id.
+2. Call `nt_get_recording_info(recording_id=...)` for timing, sample counts, and bounded topic discovery filtered by `prefix`, `regex`, or `wildcard`, with `topic_limit` defaulting to 100.
+3. Call `nt_query_recording(topics=[...], recording_id=..., output="summary")` to inspect one or more topics by exact name, prefix, regex, or wildcard. `output="samples"` returns raw rows and is the default.
 
-Both recording paths write the same NDJSON shape. See `references/replay-recording.md` for windowing and bounds.
+Both capture methods write the same NDJSON shape. See `references/replay-recording.md` for time windows and limits.

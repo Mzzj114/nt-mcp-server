@@ -1,19 +1,8 @@
 """Loopback NT4 integration tests for :mod:`nt_manager`.
 
-Each run spins up a real pyntcore NT4 server in-process
-(``NetworkTableInstance.create()``), publishes fixture topics under
-``/SmartDashboard/``, and drives ``NTManager`` as a client against
-``127.0.0.1:5810`` — the same transport a real RobotPy sim uses.
-
-NT4 gotchas this suite encodes:
-
-- ``NetworkTableInstance``'s constructor is not callable; a separate
-  server instance must come from ``NetworkTableInstance.create()``.
-- A client never sees server topics/values without a subscription, so
-  the fixtures (and the manager) must wait/poll for the sync to finish.
-
-All tests are async (``pytest.mark.anyio``) because the manager's read
-methods are coroutines.
+Starts an in-process pyntcore NT4 server on ``127.0.0.1:5810`` via
+``NetworkTableInstance.create()``, publishes ``/SmartDashboard/`` fixtures,
+and tests ``NTManager`` asynchronously under ``pytest.mark.anyio``.
 """
 
 from __future__ import annotations

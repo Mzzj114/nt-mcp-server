@@ -1,11 +1,8 @@
 """Headless stdio MCP client smoke check for nt_mcp_server.
 
-Spawns the server with ``python -m nt_mcp_server`` as a subprocess and
-speaks newline-delimited JSON-RPC 2.0 over stdio: ``initialize`` ->
-``notifications/initialized`` -> ``tools/call`` for ``nt_connect``,
-``nt_list_topics`` and ``nt_get``. Exits 0 only when ``nt_get`` on the
-Swerve pose topic returns a bare float. Run against the live sim or a
-loopback NT4 server on 5810.
+Spawns ``python -m nt_mcp_server``, runs ``initialize``, ``nt_connect``,
+``nt_list_topics``, and ``nt_get`` over JSON-RPC stdio against a live sim or
+loopback NT4 server on port 5810, and exits 0 when the Swerve pose is a float.
 
 Usage: ``uv run python tools\\mcp_client_check.py``
 """

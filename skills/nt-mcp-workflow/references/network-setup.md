@@ -1,55 +1,55 @@
 # Real robot network setup
 
-Use this reference when bringing up a live connection to a **real robot** (not the sim). The goal is simultaneous access: the agent reaches the robot's NetworkTables synchronously while the laptop keeps its internet connection. Robot-bound traffic and internet traffic must leave through separate adapters.
+Use this guide when connecting live to a real robot instead of the sim. The laptop needs two separate paths so the agent reaches robot NetworkTables while keeping internet access.
 
 ## Topology
 
-- **Preferred**: an ethernet cable from the laptop to the radio, leaving the wireless adapter free for internet. A USB network adapter works as the second adapter too.
-- The robot network is `10.TE.AM.x` (radio `.1`, roboRIO `.2`), where `TE.AM` is the team number.
-- `python -m robotpy deploy` does not need the Driver Station: a dev laptop and a test laptop (with DS) can be connected at the same time, one for deploying, the other for running.
+- **Preferred layout.** Run an ethernet cable from the laptop to the radio, leaving Wi-Fi free for the internet. A USB ethernet adapter works as the second interface too.
+- Robot networks use `10.TE.AM.x`, where `TE.AM` is the team number, `.1` is the radio, and `.2` is the roboRIO.
+- `python -m robotpy deploy` does not require the Driver Station. A dev laptop can deploy while a second laptop runs the Driver Station on the same network.
 
 ## Static routing
 
-With two adapters, add a static route so traffic to `10.0.0.0/8` goes through the robot adapter while everything else keeps the default (internet) route. All commands require admin privileges. Replace `<gateway>` with the robot adapter's gateway, and `<idx>` / `"<service>"` with the robot adapter's identity.
+Add a static route so traffic for `10.0.0.0/8` leaves through the robot adapter while all other traffic stays on the default internet route. Run every routing command as an administrator. Replace `<gateway>` with the robot adapter's gateway, and replace `<idx>` or `"<service>"` with the robot adapter's identifier.
 
 ### Windows 11
 
-Collect the inputs first (admin terminal):
+Inspect your adapters in an elevated terminal first:
 
 ```cmd
 ipconfig
 route print -4
 ```
 
-`ipconfig` shows the robot adapter's IPv4, subnet mask, and gateway; `route print -4` shows the interface list — note the robot adapter's interface index (`Idx`).
+`ipconfig` shows the robot adapter's IPv4 address, subnet mask, and gateway. `route print -4` lists the interface index as `Idx`.
 
-Persistent route (survives reboot; drop `-p` for a temporary test route):
+Add a persistent route that survives reboots, or omit `-p` for a temporary route:
 
 ```cmd
 route -p add 10.0.0.0 mask 255.0.0.0 <gateway> IF <idx>
 ```
 
-To route a single IP only, replace the target with `10.TE.AM.2 mask 255.255.255.255`.
+To route only the roboRIO IP, use `10.TE.AM.2 mask 255.255.255.255`.
 
 ### macOS
 
-Collect the exact service name of the robot adapter (it must match this output verbatim):
+Find the exact network service name for the robot adapter and use it verbatim:
 
 ```bash
 networksetup -listallnetworkservices
 ```
 
-Persistent route:
+Add a persistent route:
 
 ```bash
 sudo networksetup -setadditionalroutes "<service>" 10.0.0.0 255.0.0.0 <gateway>
 ```
 
-Additional routes append as more `<network> <mask> <gateway>` triplets on the same command. Temporary route (lost on reboot): `sudo route add -net 10.0.0.0 <gateway> 255.0.0.0`.
+Append extra `<network> <mask> <gateway>` triplets on the same command for additional routes. For a temporary route that clears on reboot, run `sudo route add -net 10.0.0.0 <gateway> 255.0.0.0`.
 
 ## Verify and connect
 
-- Windows: `route print` lists the new route under persistent routes; then `ping 10.TE.AM.2`.
-- macOS: `route get 10.TE.AM.2` shows the robot gateway and interface; then `ping 10.TE.AM.2`.
+- On Windows, confirm the route under persistent routes with `route print`, then run `ping 10.TE.AM.2`.
+- On macOS, confirm the robot gateway and interface with `route get 10.TE.AM.2`, then run `ping 10.TE.AM.2`.
 
-Back up the routing table before changing it (`route print` on Windows, `netstat -rn` on macOS) so it can be restored if traffic breaks. Once `ping` succeeds, run `nt_connect` with `team_number` or `server_ip="10.TE.AM.2"` and continue with `automated-workflow.md`.
+Save your current routing table before making changes (`route print` on Windows, `netstat -rn` on macOS) so you can revert if traffic breaks. Once `ping` replies, call `nt_connect` with `team_number` or `server_ip="10.TE.AM.2"` and continue in `automated-workflow.md`.

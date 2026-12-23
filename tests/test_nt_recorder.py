@@ -179,13 +179,8 @@ async def test_reader_list_topics_with_prefix(
     prefixed = nt_recorder.list_topics(
         output_dir=str(tmp_path), prefix="/SmartDashboard/"
     )
-    # Prefix filter narrows correctly: every returned topic matches the
-    # prefix and every fixture topic is present. We do NOT assert the
-    # result contains ONLY fixture topics — NetworkTableInstance.getDefault()
-    # is a process-wide singleton, so topics published by client-SET tests
-    # in other modules (e.g. /SmartDashboard/client_int) persist in the
-    # default instance's local store and get recorded alongside the
-    # fixture topics when this suite runs as part of the full test run.
+    # Assert prefix matching and fixture presence rather than exact equality:
+    # the singleton default NT instance keeps topics written by earlier test modules.
     assert all(topic.startswith("/SmartDashboard/") for topic in prefixed)
     assert set(FIXTURE_NAMES) <= set(prefixed)
     assert nt_recorder.list_topics(
