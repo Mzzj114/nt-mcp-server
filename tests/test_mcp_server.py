@@ -772,11 +772,16 @@ async def test_nt_connect_timeout_reports_diagnostics(mcp_synced: None) -> None:
     }
     assert isinstance(response["connections"], list)
     assert isinstance(response["elapsed_seconds"], float)
-    assert "hint" in response
+    assert nt_mcp_server.nt_connection_info()["target"] is None
+    assert not nt_mcp_server.manager.is_connected()
+    assert "127.0.0.1:5811" in response["hint"]
+    assert "5810" not in response["hint"]
 
-    # The timed-out client is still running against 5811; disconnect
-    # before restoring the fixture target.
-    nt_mcp_server.nt_disconnect()
+    team = await nt_mcp_server.nt_connect(
+        team_number=9999, server_port=5811, timeout_seconds=0.1
+    )
+    assert "9999" in team["hint"] and "5811" in team["hint"]
+    assert nt_mcp_server.nt_connection_info()["target"] is None
     status = await nt_mcp_server.nt_connect(server_ip="127.0.0.1", server_port=PORT)
     assert status["connected"] is True
 

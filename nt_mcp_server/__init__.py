@@ -583,7 +583,8 @@ async def nt_connect(
     and re-targeting a running client are refused with a structured
     error (``connected: false`` plus ``error``); call ``nt_disconnect``
     before connecting elsewhere. On timeout the response carries
-    ``connections`` diagnostics and a routing ``hint``.
+    ``connections`` diagnostics and a routing ``hint``. A timed-out
+    attempt is stopped automatically so you can retry another target.
     """
     try:
         manager.connect(
@@ -597,19 +598,28 @@ async def nt_connect(
     target = manager.target
     start = time.monotonic()
     deadline = start + timeout_seconds
-    while time.monotonic() < deadline:
+    while manager.target is target:
         if manager.is_connected():
             return {"connected": True, "status": "connected", "target": target}
-        await asyncio.sleep(_CONNECT_POLL_INTERVAL_SECONDS)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(_CONNECT_POLL_INTERVAL_SECONDS, remaining))
+    diagnostics = manager.connection_info()
+    if manager.target is target:
+        if diagnostics["connected"]:
+            return {"connected": True, "status": "connected", "target": target}
+        manager.disconnect()
+    address = f"team {team_number}" if team_number is not None else server_ip
     return {
         "connected": False,
         "status": "not connected",
         "target": target,
-        "connections": manager.connection_info()["connections"],
+        "connections": diagnostics["connections"],
         "elapsed_seconds": time.monotonic() - start,
         "hint": (
-            "check the target address/port, that the robot's NT4 server "
-            "(5810) is listening, and the host routing"
+            f"check that the NT4 server at {address}:{server_port} is "
+            "listening and verify host routing"
         ),
     }
 
