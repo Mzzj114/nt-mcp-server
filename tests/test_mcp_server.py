@@ -118,6 +118,8 @@ async def test_mcp_schemas_describe_and_validate_parameters() -> None:
         assert "output_dir" not in sample
         assert sample["duration"]["exclusiveMinimum"] == 0
         assert sample["duration"]["maximum"] == 60
+        query = tools["nt_query_recording"].inputSchema["properties"]
+        assert query["output"]["enum"] == ["summary", "samples", "windows"]
         read = tools["nt_read_topics"].inputSchema["properties"]
         assert read["include_metadata"]["type"] == "boolean"
         assert read["include_metadata"]["default"] is False
@@ -1301,7 +1303,18 @@ def _write_capture_recording(tmp_path) -> str:
     return recording.name
 
 
-@pytest.mark.parametrize("output", ["samples", "summary", "windows", "table"])
+def test_query_unknown_output() -> None:
+    result = nt_mcp_server.nt_query_recording(
+        topics=["/x"], recording_id="example.ndjson", output="table"
+    )
+    assert result["recording_id"] == "example.ndjson"
+    assert result["output"] == "table"
+    assert all(mode in result["error"] for mode in ("summary", "samples", "windows"))
+    assert result["rows"] == result["total_rows"] == 0
+    assert result["truncated"] is False
+
+
+@pytest.mark.parametrize("output", ["samples", "summary", "windows"])
 def test_recording_default_clock(tmp_path, output):
     args = dict(recording_id=_write_capture_recording(tmp_path), output_dir=str(tmp_path))
     result = nt_mcp_server.nt_query_recording(**args, topics=["/x"], output=output)
@@ -1357,123 +1370,6 @@ def test_nt_query_recording_capture_time_basis_is_legacy_safe(tmp_path) -> None:
     assert "per-event capture_time" in result["error"]
     assert result["rows"] == 0
     assert result["truncated"] is False
-
-
-def test_nt_query_recording_table(tmp_path) -> None:
-    """Table mode returns aligned rows and echoes the resolved window."""
-    recording = tmp_path / "table.ndjson"
-    events = [
-        {"time": 1000.0, "topic": "/a", "value": 1},
-        {"time": 1001.0, "topic": "/a", "value": 2},
-        {"time": 1002.0, "topic": "/a", "value": 3},
-        {"time": 1000.0, "topic": "/b", "value": 10},
-        {"time": 1002.0, "topic": "/b", "value": 30},
-    ]
-    recording.write_text(
-        "\n".join(json.dumps(event) for event in events), encoding="utf-8"
-    )
-    result = nt_mcp_server.nt_query_recording(
-        topics=["/a", "/b"],
-        recording_id=recording.name,
-        output_dir=str(tmp_path),
-        start=1000.0,
-        end=1003.0,
-        output="table",
-        table_interval_seconds=1.0,
-        table_max_gap_seconds=1.5,
-    )
-    assert result["columns"] == ["/a", "/b"]
-    assert result["rows"] == 3
-    assert result["total_rows"] == 3
-    assert result["truncated"] is False
-    assert result["table"][1] == {
-        "time": 1001.0,
-        "values": {"/a": 2, "/b": 10},
-    }
-    assert result["window"]["basis"] == "event"
-    json.dumps(result)
-
-
-def test_nt_query_recording_table_respects_budget(tmp_path) -> None:
-    """Table clipping is visible through rows/total_rows/truncated."""
-    recording = tmp_path / "table-budget.ndjson"
-    events = [
-        {"time": float(1000 + index), "topic": "/a", "value": index}
-        for index in range(10)
-    ]
-    recording.write_text(
-        "\n".join(json.dumps(event) for event in events), encoding="utf-8"
-    )
-    result = nt_mcp_server.nt_query_recording(
-        topics=["/a"],
-        recording_id=recording.name,
-        output_dir=str(tmp_path),
-        start=1000.0,
-        end=1010.0,
-        output="table",
-        table_interval_seconds=1.0,
-        max_rows=3,
-    )
-    assert result["rows"] == 3
-    assert result["total_rows"] == 10
-    assert result["truncated"] is True
-
-
-def test_nt_query_recording_table_does_not_clip_source_by_limit(tmp_path) -> None:
-    """Table mode keeps every source sample; limit is not a source cap."""
-    recording = tmp_path / "table-source.ndjson"
-    events = [
-        {"time": 1000.0 + index, "topic": "/a", "value": index}
-        for index in range(1500)
-    ]
-    recording.write_text(
-        "\n".join(json.dumps(event) for event in events), encoding="utf-8"
-    )
-    result = nt_mcp_server.nt_query_recording(
-        topics=["/a"],
-        recording_id=recording.name,
-        output_dir=str(tmp_path),
-        start=1000.0,
-        end=2500.0,
-        output="table",
-        table_interval_seconds=2.0,
-        table_max_gap_seconds=2.0,
-        limit=10,
-    )
-    assert result["rows"] == 750
-    assert result["total_rows"] == 750
-    assert result["truncated"] is False
-    assert result["table"][-1]["time"] == 2498.0
-    assert result["table"][-1]["values"]["/a"] == 1498
-
-
-def test_nt_query_recording_table_char_ceiling_trims_columns(tmp_path) -> None:
-    """Long topic names cannot push table output past the 60k ceiling."""
-    topics = [
-        f"/SmartDashboard/{index:03d}/" + "x" * 180 for index in range(500)
-    ]
-    recording = tmp_path / "table-wide.ndjson"
-    with recording.open("w", encoding="utf-8") as file:
-        for topic in topics:
-            file.write(
-                json.dumps({"time": 1000.0, "topic": topic, "value": 1}) + "\n"
-            )
-    result = nt_mcp_server.nt_query_recording(
-        regex=".",
-        recording_id=recording.name,
-        output_dir=str(tmp_path),
-        start=1000.0,
-        end=1001.0,
-        output="table",
-        table_interval_seconds=1.0,
-    )
-    dumped = json.dumps(result)
-    assert len(dumped) <= 60_000
-    assert result["truncated"] is True
-    assert result["columns_truncated"] is True
-    assert result["columns"] == sorted(topics)[: len(result["columns"])]
-    for row in result["table"]:
-        assert set(row["values"]) <= set(result["columns"])
 
 
 @pytest.mark.anyio

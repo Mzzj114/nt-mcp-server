@@ -473,7 +473,7 @@ def test_byte_limit_keeps_exact_complete_line(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("reader", [
     nt_recorder.get_history, nt_recorder.get_windows,
-    nt_recorder.subscribe_offline, nt_recorder.build_table,
+    nt_recorder.subscribe_offline,
 ])
 @pytest.mark.parametrize("basis", [None, "capture", "event"])
 def test_reader_uses_capture_default_and_window_clock(tmp_path, reader, basis):
@@ -483,18 +483,14 @@ def test_reader_uses_capture_default_and_window_clock(tmp_path, reader, basis):
         args["window"] = nt_recorder.describe_window(
             **args, time_basis=basis, start=start, end=start + 2
         )
-    if reader != nt_recorder.build_table:
-        args["return_meta"] = True
+    args["return_meta"] = True
     if reader == nt_recorder.get_history:
         args["topic"] = "/x"
     else:
         args["topics"] = ["/x"]
     result = reader(**args)
     assert result["window"]["basis"] == (basis or "capture")
-    if reader == nt_recorder.build_table:
-        assert result["table"][0]["values"]["/x"] == 1
-    else:
-        assert result["rows"] > 0
+    assert result["rows"] > 0
 
 
 def test_snapshot_activity_and_replay(tmp_path):
@@ -567,95 +563,6 @@ def test_reader_summary_reports_rate_gaps_and_std(tmp_path) -> None:
     assert summary["effective_hz"] == pytest.approx(4 / 11.0)
     assert summary["max_gap_seconds"] == pytest.approx(8.0)
     assert summary["std"] == pytest.approx(2 ** 0.5)
-
-
-def test_build_table_aligns_topics_on_common_grid(tmp_path) -> None:
-    """Table mode forward-fills each topic and emits null past max_gap."""
-    recording = tmp_path / "table.ndjson"
-    events = [
-        {"time": 1000.0, "topic": "/a", "value": 1},
-        {"time": 1001.0, "topic": "/a", "value": 2},
-        {"time": 1002.0, "topic": "/a", "value": 3},
-        {"time": 1000.0, "topic": "/b", "value": 10},
-        {"time": 1002.0, "topic": "/b", "value": 30},
-    ]
-    recording.write_text(
-        "\n".join(json.dumps(event) for event in events), encoding="utf-8"
-    )
-    table = nt_recorder.build_table(
-        topics=["/a", "/b"],
-        recording_id=recording.name,
-        output_dir=str(tmp_path),
-        start=1000.0,
-        end=1003.0,
-        interval_seconds=1.0,
-        max_gap_seconds=1.5,
-    )
-    assert table["columns"] == ["/a", "/b"]
-    assert table["total_rows"] == 3
-    assert table["truncated"] is False
-    assert table["table"] == [
-        {"time": 1000.0, "values": {"/a": 1, "/b": 10}},
-        {"time": 1001.0, "values": {"/a": 2, "/b": 10}},
-        {"time": 1002.0, "values": {"/a": 3, "/b": 30}},
-    ]
-    strict = nt_recorder.build_table(
-        topics=["/a", "/b"],
-        recording_id=recording.name,
-        output_dir=str(tmp_path),
-        start=1000.0,
-        end=1003.0,
-        interval_seconds=1.0,
-        max_gap_seconds=0.5,
-    )
-    assert strict["table"][1]["values"]["/b"] is None
-
-
-def test_build_table_reports_row_budget_clipping(tmp_path) -> None:
-    """max_rows caps built grid rows while total_rows stays truthful."""
-    recording = tmp_path / "table-budget.ndjson"
-    events = [
-        {"time": float(1000 + index), "topic": "/a", "value": index}
-        for index in range(10)
-    ]
-    recording.write_text(
-        "\n".join(json.dumps(event) for event in events), encoding="utf-8"
-    )
-    table = nt_recorder.build_table(
-        topics=["/a"],
-        recording_id=recording.name,
-        output_dir=str(tmp_path),
-        start=1000.0,
-        end=1010.0,
-        interval_seconds=1.0,
-        max_rows=3,
-    )
-    assert len(table["table"]) == 3
-    assert table["total_rows"] == 10
-    assert table["truncated"] is True
-
-
-@pytest.mark.parametrize("base", [1000.0, 1_700_000_000.0])
-def test_build_table_includes_aligned_final_timestamp(tmp_path, base) -> None:
-    """Floating-point error must not drop an aligned final grid row."""
-    recording = tmp_path / "table-precision.ndjson"
-    events = [
-        {"time": base + index / 10, "topic": "/a", "value": index}
-        for index in range(4)
-    ]
-    recording.write_text(
-        "\n".join(json.dumps(event) for event in events), encoding="utf-8"
-    )
-    table = nt_recorder.build_table(
-        topics=["/a"],
-        recording_id=recording.name,
-        output_dir=str(tmp_path),
-        interval_seconds=0.1,
-    )
-    assert table["total_rows"] == 4
-    assert table["truncated"] is False
-    assert table["table"][-1]["time"] == pytest.approx(base + 0.3)
-    assert table["table"][-1]["values"]["/a"] == 3
 
 
 def test_reader_capture_basis_relative_and_iso_bounds(tmp_path) -> None:

@@ -155,9 +155,9 @@ OutputMode = Annotated[
     ),
 ]
 RecordingOutputMode = Annotated[
-    Literal["summary", "samples", "windows", "table"],
+    Literal["summary", "samples", "windows"],
     Field(
-        description="summary returns statistics over retained rows; samples returns timestamp/value rows; windows returns contiguous activity intervals per topic, split when the gap exceeds window_gap_seconds; table resamples selected topics onto one common time grid."
+        description="summary returns statistics over retained rows; samples returns timestamp/value rows; windows returns contiguous activity intervals per topic, split when the gap exceeds window_gap_seconds."
     ),
 ]
 WindowGap = Annotated[
@@ -168,28 +168,12 @@ WindowGap = Annotated[
         description="Maximum quiet gap in seconds between events of the same topic before a new activity window starts.",
     ),
 ]
-TableInterval = Annotated[
-    float,
-    Field(
-        gt=0,
-        allow_inf_nan=False,
-        description="Spacing in seconds of the common time grid used by output='table'.",
-    ),
-]
-TableMaxGap = Annotated[
-    float,
-    Field(
-        ge=0,
-        allow_inf_nan=False,
-        description="Maximum age in seconds of a topic's last sample for output='table'; older values become null.",
-    ),
-]
 RowLimit = Annotated[
     int,
     Field(
         ge=1,
         le=5000,
-        description="Maximum retained events per topic for samples/summary, or windows per topic for windows; table mode is bounded by max_rows and the character ceiling instead.",
+        description="Maximum retained events per topic for samples/summary, or windows per topic for windows.",
     ),
 ]
 OptionalRowLimit = Annotated[
@@ -525,53 +509,6 @@ def _bounded_events(response: dict, key: str, output: str, max_rows: int) -> dic
         dropped += 1
     response["topics_dropped"] = dropped
     return response
-
-
-def _bound_table_response(response: dict, max_chars: int) -> dict:
-    """Trim table columns and rows until the whole envelope fits ``max_chars``.
-
-    ``enforce_max_chars`` can only drop table rows; the sibling ``columns``
-    list is outside its trim-able container, so a recording with many long
-    topic names can exceed the ceiling with zero rows. This first drops the
-    alphabetically-last columns (removing their keys from every row) until
-    the empty-table envelope fits, then lets ``enforce_max_chars`` spend the
-    remaining budget on rows.
-    """
-    columns = list(response.get("columns", []))
-    table = response.get("table", [])
-    probe = dict(response)
-    probe["table"] = []
-    probe["columns"] = columns
-    # Reserve the fields this helper may add so the verified envelope still
-    # fits after they are written.
-    probe["columns_truncated"] = True
-    probe["truncated"] = True
-    size = len(json.dumps(probe))
-    dropped_columns = 0
-    while columns and size > max_chars:
-        removed = columns.pop()
-        dropped_columns += 1
-        # Removing a list element saves its JSON text plus ", ". The estimate
-        # over-subtracts for the final element, so verify below.
-        size -= len(json.dumps(removed)) + 2
-        for row in table:
-            values = row.get("values")
-            if isinstance(values, dict):
-                values.pop(removed, None)
-    probe["columns"] = columns
-    while columns and len(json.dumps(probe)) > max_chars:
-        removed = columns.pop()
-        dropped_columns += 1
-        for row in table:
-            values = row.get("values")
-            if isinstance(values, dict):
-                values.pop(removed, None)
-        probe["columns"] = columns
-    response["columns"] = columns
-    if dropped_columns:
-        response["columns_truncated"] = True
-        response["truncated"] = True
-    return enforce_max_chars(response, "table", max_chars)
 
 
 @mcp.tool(
@@ -1404,8 +1341,6 @@ def nt_query_recording(
     wildcard: WildcardFilter = None,
     time_basis: TimeBasis = None,
     window_gap_seconds: WindowGap = 1.0,
-    table_interval_seconds: TableInterval = 0.1,
-    table_max_gap_seconds: TableMaxGap = 1.0,
 ) -> dict:
     """Return selected events from a recording.
 
@@ -1430,27 +1365,21 @@ def nt_query_recording(
     contiguous activity intervals per topic, splitting when the quiet gap
     exceeds ``window_gap_seconds``; each window reports ``start``, ``end``,
     ``duration_seconds``, ``samples`` and ``mean_interval_seconds``.
-    ``output="table"`` resamples selected topics onto a common grid spaced
-    by ``table_interval_seconds``; each row is
-    ``{"time": t, "values": {topic: value | null}}`` and a topic's last
-    sample is reused only within ``table_max_gap_seconds``. Table mode reads
-    every source sample in the window; ``limit`` does not cap per-topic
-    source data there. ``limit`` caps entries per topic for samples/summary
+    ``limit`` caps entries per topic for samples/summary
     and windows per topic for windows; ``max_rows`` caps the total across
     topics. The response always states ``rows``, ``total_rows`` and
     ``truncated`` so clipping is never silent, including per-topic window
     clipping. A bare ``"/"`` prefix is refused; ``nt_get_recording_info``
     discovers topic names for a narrower query. A final character ceiling
-    keeps the whole response under 60,000 serialized characters; table
-    columns trimmed to fit set ``columns_truncated`` and ``truncated``.
+    keeps the whole response under 60,000 serialized characters.
     """
-    if output not in ("summary", "samples", "windows", "table"):
+    if output not in ("summary", "samples", "windows"):
         return {
             "recording_id": recording_id,
             "output": output,
             "error": (
                 f"unknown output mode {output!r}; valid modes: "
-                "'summary', 'samples', 'windows', 'table'"
+                "'summary', 'samples', 'windows'"
             ),
             "rows": 0,
             "total_rows": 0,
@@ -1508,46 +1437,6 @@ def nt_query_recording(
             "total_rows": 0,
             "truncated": False,
         }
-    if output == "table":
-        try:
-            table = nt_recorder.build_table(
-                prefixes=prefixes,
-                recording_id=recording_id,
-                output_dir=dir_,
-                sample_interval=sample_interval,
-                topics=topics,
-                regex=regex,
-                wildcard=wildcard,
-                interval_seconds=table_interval_seconds,
-                max_gap_seconds=table_max_gap_seconds,
-                max_rows=max_rows,
-                time_basis=time_basis,
-                window=window,
-            )
-        except ValueError as exc:
-            return {
-                "recording_id": recording_id,
-                "error": str(exc),
-                "columns": [],
-                "table": [],
-                "rows": 0,
-                "total_rows": 0,
-                "truncated": False,
-            }
-        return _bound_table_response(
-            {
-                "recording_id": recording_id,
-                "window": window,
-                "columns": table["columns"],
-                "table": table["table"],
-                "rows": len(table["table"]),
-                "total_rows": table["total_rows"],
-                "truncated": table["truncated"],
-                "interval_seconds": table["interval_seconds"],
-                "max_gap_seconds": table["max_gap_seconds"],
-            },
-            _MAX_RESPONSE_CHARS,
-        )
     if output == "windows":
         windows = nt_recorder.get_windows(
             prefixes=prefixes,

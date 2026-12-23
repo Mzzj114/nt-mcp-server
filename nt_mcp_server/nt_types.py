@@ -359,7 +359,7 @@ def enforce_max_chars(
     retained = groups[: len(groups) - dropped_topics]
     for topic, row in round_robin_rows(retained):
         survivors = kept_rows[topic]
-        # Preserve the flat table's existing first-row separator allowance.
+        # Preserve the flat list's existing first-row separator allowance.
         cost = len(json.dumps(row)) + (2 if flat or survivors else 0)
         if cost <= remaining:
             remaining -= cost
