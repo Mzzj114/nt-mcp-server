@@ -38,6 +38,9 @@ _CONNECT_TIMEOUT_SECONDS = 5.0
 _CONNECT_POLL_SECONDS = 0.05
 
 
+DEFAULT_MAX_BYTES = 100 * 1024 * 1024
+
+
 class Recorder:
     """Record NetworkTables value events to an NDJSON file.
 
@@ -49,7 +52,7 @@ class Recorder:
     ``sample_interval`` keeps at most one sample per topic per interval,
     ``change_only`` drops samples whose value changed by <= the threshold,
     both via the same ``StreamDecimator`` used by ``NTManager.subscribe``.
-    ``max_capture_rows`` stops capture once that many rows are written.
+    ``max_bytes`` limits complete NDJSON lines; ``max_capture_rows`` is optional.
     After ``run()``: ``rows`` (int), ``topics`` (sorted unique names written),
     ``truncated`` (True only when the cap stopped capture early), plus actual
     capture wall-clock and event-span metadata. Metadata is persisted in a
@@ -71,7 +74,7 @@ class Recorder:
         regex: str | None = None,
         wildcard: str | None = None,
         label: str | None = None,
-        idle_stop_seconds: float | None = None,
+        max_bytes: int | None = DEFAULT_MAX_BYTES,
     ) -> None:
         self.manager = manager
         self.output_dir = output_dir
@@ -87,7 +90,7 @@ class Recorder:
         self._decimator = StreamDecimator(
             sample_interval=sample_interval, change_only=change_only
         )
-        self._max_capture_rows = max_capture_rows
+        self.max_capture_rows = max_capture_rows
         self.sample_interval = sample_interval
         self.change_only = change_only
         self.recording_id = recording_id
@@ -96,11 +99,9 @@ class Recorder:
         self.topics: list[str] = []
         self.truncated = False
         self.label = label
-        self.idle_stop_seconds = idle_stop_seconds
-        self.idle_stopped = False
-        self.last_activity_age_seconds: float | None = None
-        self._last_event_monotonic: float | None = None
-        self._capture_started_monotonic: float | None = None
+        self.max_bytes = max_bytes
+        self.bytes_written = 0
+        self.stop_reason: str | None = None
         self.capture_started_at: float | None = None
         self.capture_ended_at: float | None = None
         self.capture_duration_seconds: float | None = None
@@ -117,30 +118,16 @@ class Recorder:
         path = os.path.join(self.output_dir, filename)
         started_monotonic: float | None = None
         try:
-            with open(path, "w", encoding="utf-8") as file:
+            with open(path, "wb") as file:
                 self.capture_started_at = time.time()
                 started_monotonic = time.monotonic()
-                self._capture_started_monotonic = started_monotonic
                 if self.duration is not None:
                     # asyncio.timeout fires at the generator's await point even
                     # when no events are flowing (bare time.monotonic checks
                     # inside the async for never regain control between events).
                     try:
                         async with asyncio.timeout(self.duration):
-                            async for (
-                                topic,
-                                value,
-                                time_seconds,
-                            ) in self.manager.subscribe_stream(
-                                self.prefixes,
-                                self.selected_topics,
-                                self.regex,
-                                self.wildcard,
-                            ):
-                                if not self._write_filtered(
-                                    file, topic, value, time_seconds
-                                ):
-                                    break
+                            await self._consume(file)
                     except TimeoutError:
                         pass
                 else:
@@ -151,10 +138,6 @@ class Recorder:
                 self.capture_ended_at = time.time()
                 self.capture_duration_seconds = max(
                     0.0, ended_monotonic - started_monotonic
-                )
-                activity_anchor = self._last_event_monotonic or started_monotonic
-                self.last_activity_age_seconds = max(
-                    0.0, ended_monotonic - activity_anchor
                 )
             self.topics = sorted(self._topics)
             if self.event_started_at is not None and self.event_ended_at is not None:
@@ -185,25 +168,23 @@ class Recorder:
             "wildcard": self.wildcard,
             "sample_interval": self.sample_interval,
             "change_only": self.change_only,
-            "max_rows": self._max_capture_rows,
+            "max_rows": self.max_capture_rows,
             "rows": self.rows,
             "topic_count": len(self.topics),
             "truncated": self.truncated,
             "label": self.label,
-            "idle_stop_seconds": self.idle_stop_seconds,
-            "idle_stopped": self.idle_stopped,
-            "last_activity_age_seconds": self.last_activity_age_seconds,
+            "max_bytes": self.max_bytes,
+            "bytes_written": self.bytes_written,
+            "stop_reason": self.stop_reason,
         }
         with open(_metadata_path(path), "w", encoding="utf-8") as file:
             json.dump(metadata, file, separators=(",", ":"))
 
     async def _run_until_stop(self, file) -> None:
-        """Consume the stream until ``stop_event`` or the idle timeout."""
+        """Consume the stream until ``stop_event`` or a capture limit."""
         consume_task = asyncio.create_task(self._consume(file))
         stop_task = asyncio.create_task(self.stop_event.wait())
         tasks = {consume_task, stop_task}
-        if self.idle_stop_seconds is not None:
-            tasks.add(asyncio.create_task(self._idle_watchdog()))
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -216,43 +197,36 @@ class Recorder:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
 
-    async def _idle_watchdog(self) -> None:
-        """Stop capture after ``idle_stop_seconds`` without a written event."""
-        assert self.idle_stop_seconds is not None
-        while True:
-            started = self._capture_started_monotonic or time.monotonic()
-            last = self._last_event_monotonic or started
-            remaining = self.idle_stop_seconds - (time.monotonic() - last)
-            if remaining <= 0:
-                self.idle_stopped = True
-                return
-            # Sleep toward the deadline instead of polling at a fixed 10 Hz.
-            # A newly written event resets ``_last_event_monotonic``, so the
-            # next wake recomputes the remaining quiet time.
-            await asyncio.sleep(min(remaining, 1.0))
-
     async def _consume(self, file) -> None:
-        async for topic, value, time_seconds in self.manager.subscribe_stream(
+        async for topic, value, time_seconds, immediate in self.manager.subscribe_events(
             self.prefixes,
             self.selected_topics,
             self.regex,
             self.wildcard,
         ):
-            if not self._write_filtered(file, topic, value, time_seconds):
+            if not self._write_filtered(file, topic, value, time_seconds, immediate):
                 break
 
     def _write_filtered(
-        self, file, topic: str, value: Any, time_seconds: float
+        self, file, topic: str, value: Any, time_seconds: float, immediate: bool
     ) -> bool:
         """Write one event through the decimator; update capture stats.
 
-        Returns False only when ``max_capture_rows`` was reached and the
-        caller must stop consuming (the file is already flushed per line).
+        Return False when a complete line cannot fit or a cap is reached.
         """
         if not self._decimator.keep(topic, value, time_seconds):
             return True
-        _write_event(file, topic, value, time_seconds, capture_time=time.time())
-        self._last_event_monotonic = time.monotonic()
+        event = {"time": time_seconds, "topic": topic, "value": value, "capture_time": time.time()}
+        if immediate:
+            event["immediate"] = True
+        line = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+        if self.max_bytes is not None and self.bytes_written + len(line) > self.max_bytes:
+            self.stop_reason = "max_bytes"
+            self.truncated = True
+            return False
+        file.write(line)
+        file.flush()
+        self.bytes_written += len(line)
         self.rows += 1
         self._topics.add(topic)
         if time_seconds > 0:
@@ -260,29 +234,12 @@ class Recorder:
                 self.event_started_at = time_seconds
             if self.event_ended_at is None or time_seconds > self.event_ended_at:
                 self.event_ended_at = time_seconds
-        if self._max_capture_rows is not None and self.rows >= self._max_capture_rows:
-            self.truncated = True
-            return False
-        return True
-
-
-def _write_event(
-    file,
-    topic: str,
-    value: Any,
-    time_seconds: float,
-    capture_time: float | None = None,
-) -> None:
-    """Write one NDJSON line and flush.
-
-    ``capture_time`` is the local wall-clock write time; it is additive so
-    legacy readers that only use ``time`` remain compatible.
-    """
-    line = {"time": time_seconds, "topic": topic, "value": value}
-    if capture_time is not None:
-        line["capture_time"] = capture_time
-    file.write(json.dumps(line) + "\n")
-    file.flush()
+        if self.bytes_written == self.max_bytes:
+            self.stop_reason = "max_bytes"
+        elif self.max_capture_rows is not None and self.rows >= self.max_capture_rows:
+            self.stop_reason = "max_rows"
+        self.truncated = self.stop_reason is not None
+        return not self.truncated
 
 
 def _emit(quiet: bool, message: str) -> None:
@@ -483,9 +440,10 @@ def list_recordings(output_dir: str = "./recordings") -> list[dict]:
                         "capture_duration_seconds",
                         "event_span_seconds",
                         "label",
-                        "idle_stop_seconds",
-                        "idle_stopped",
-                        "last_activity_age_seconds",
+                        "max_bytes",
+                        "max_rows",
+                        "bytes_written",
+                        "stop_reason",
                     )
                 }
             )
@@ -522,6 +480,33 @@ def list_topics(
             continue
         topics.add(topic)
     return sorted(topics)
+
+
+def _default_basis(path: str | None) -> str:
+    metadata = _read_capture_metadata(path) if path else None
+    if (metadata and metadata.get("capture_started_at") is not None
+            and "capture_time" in (metadata.get("event_time_fields") or ())):
+        return "capture"
+    return "event"
+
+
+def _reader_basis(path: str | None, basis: str | None, window: dict | None) -> str:
+    """Keep supplied bounds and sample timestamps in the same clock domain."""
+    if window is not None and "basis" in window:
+        if basis is not None and basis != window["basis"]:
+            raise ValueError("time_basis conflicts with the supplied window")
+        basis = window["basis"]
+    if basis is None:
+        return _default_basis(path)
+    _validate_time_basis(basis)
+    return basis
+
+
+def _sample(event: dict, timestamp: float) -> dict:
+    sample = {"time": timestamp, "value": event.get("value")}
+    if event.get("immediate"):
+        sample["immediate"] = True
+    return sample
 
 
 def _require_capture_metadata(path: str) -> dict[str, Any]:
@@ -706,7 +691,7 @@ def describe_window(
     start: float | str | None = None,
     end: float | str | None = None,
     last_seconds: float | None = None,
-    time_basis: str = "event",
+    time_basis: str | None = None,
 ) -> dict[str, Any]:
     """Return the resolved query window for a recording.
 
@@ -714,6 +699,8 @@ def describe_window(
     given and ``data_start``/``data_end`` null.
     """
     path = _resolve_recording(recording_id, output_dir)
+    if time_basis is None:
+        time_basis = _default_basis(path)
     if path is None:
         return _empty_window(time_basis, start, end)
     _, _, window = _resolve_window(path, start, end, last_seconds, time_basis)
@@ -746,7 +733,7 @@ def get_history(
     sample_interval: float | None = None,
     format: str = "samples",
     return_meta: bool = False,
-    time_basis: str = "event",
+    time_basis: str | None = None,
     window: dict[str, Any] | None = None,
 ) -> list[dict] | dict:
     """Return the event history for one topic.
@@ -758,7 +745,7 @@ def get_history(
     the retained samples, and
     ``format="summary"`` returns min/max/mean/last.
 
-    ``time_basis="event"`` (default) filters on NT last-change timestamps.
+    Defaults to the window clock or capture when available, otherwise event.
     ``time_basis="capture"`` uses each event's wall-clock ``capture_time``
     and accepts ISO-8601 or ``+seconds`` bounds relative to capture start;
     legacy recordings without capture timestamps are refused.
@@ -778,6 +765,7 @@ def get_history(
     ``total_rows > rows``.
     """
     path = _resolve_recording(recording_id, output_dir)
+    time_basis = _reader_basis(path, time_basis, window)
     if path is None:
         if not return_meta:
             return []
@@ -811,7 +799,7 @@ def get_history(
             continue
         if limit is not None and len(events) >= limit:
             continue
-        events.append({"time": t, "value": event.get("value")})
+        events.append(_sample(event, t))
     rows = len(events)
     if format == "summary":
         events = summarize(events)
@@ -831,6 +819,7 @@ def get_recording_info(
     wildcard: str | None = None,
     topic_limit: int = 100,
     include_activity: bool = False,
+    time_basis: str | None = None,
 ) -> dict:
     """Return metadata for a recording.
 
@@ -845,7 +834,8 @@ def get_recording_info(
     ``topic_limit`` matching topics, with ``first_time``, ``last_time``,
     ``span_seconds``, ``mean_interval_seconds``, ``effective_hz``,
     ``max_gap_seconds`` and ``last_change_age_seconds`` (relative to the
-    recording's latest event timestamp). ``activity_truncated`` reports
+    latest activity timestamp on the selected clock). Capture activity
+    ignores tagged initial snapshots. ``activity_truncated`` reports
     whether more matching topics exist.
     """
     if not 1 <= topic_limit <= 1000:
@@ -856,6 +846,12 @@ def get_recording_info(
     path = _resolve_recording(recording_id, output_dir)
     if path is None:
         return {"error": "no recording found"}
+    if time_basis is None:
+        time_basis = _default_basis(path)
+    _validate_time_basis(time_basis)
+    if time_basis == "capture":
+        _require_capture_metadata(path)
+    activity_end = None
     min_time = None
     max_time = None
     total = 0
@@ -868,15 +864,18 @@ def get_recording_info(
             min_time = timestamp if min_time is None else min(min_time, timestamp)
             max_time = timestamp if max_time is None else max(max_time, timestamp)
         topic = event.get("topic")
-        if isinstance(topic, str):
-            topics.add(topic)
-            if (
-                include_activity
-                and selector.matches(topic)
-                and isinstance(timestamp, (int, float))
-                and not isinstance(timestamp, bool)
-                and timestamp > 0
-            ):
+        if not isinstance(topic, str):
+            continue
+        topics.add(topic)
+        if not include_activity:
+            continue
+        if time_basis == "capture":
+            if event.get("immediate"):
+                continue
+            timestamp = event.get("capture_time")
+        if type(timestamp) in (int, float) and timestamp > 0:
+            activity_end = max(activity_end or timestamp, timestamp)
+            if selector.matches(topic):
                 times_by_topic.setdefault(topic, []).append(timestamp)
     event_span = max_time - min_time if min_time is not None else 0.0
     matching_topics = sorted(topic for topic in topics if selector.matches(topic))
@@ -901,6 +900,7 @@ def get_recording_info(
         "duration_source": (
             "capture" if capture_duration is not None else "event_span"
         ),
+        "time_basis": time_basis,
         "total_samples": total,
         "topic_count": len(topics),
         "matching_topic_count": len(matching_topics),
@@ -910,7 +910,7 @@ def get_recording_info(
     }
     if include_activity:
         activity = {
-            topic: _activity_from_times(times_by_topic.get(topic, ()), max_time)
+            topic: _activity_from_times(times_by_topic.get(topic, ()), activity_end)
             for topic in matching_topics[:topic_limit]
         }
         result["activity"] = activity
@@ -928,9 +928,10 @@ def get_recording_info(
                     "event_started_at",
                     "event_ended_at",
                     "label",
-                    "idle_stop_seconds",
-                    "idle_stopped",
-                    "last_activity_age_seconds",
+                    "max_bytes",
+                    "max_rows",
+                    "bytes_written",
+                    "stop_reason",
                 )
             }
         )
@@ -972,7 +973,7 @@ def get_windows(
     regex: str | None = None,
     wildcard: str | None = None,
     gap_seconds: float = 1.0,
-    time_basis: str = "event",
+    time_basis: str | None = None,
     return_meta: bool = False,
     window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -995,6 +996,7 @@ def get_windows(
     if selector.empty:
         raise ValueError("at least one topic selector is required")
     path = _resolve_recording(recording_id, output_dir)
+    time_basis = _reader_basis(path, time_basis, window)
     if path is None:
         if not return_meta:
             return {}
@@ -1096,7 +1098,7 @@ def build_table(
     interval_seconds: float = 0.1,
     max_gap_seconds: float = 1.0,
     max_rows: int = 5000,
-    time_basis: str = "event",
+    time_basis: str | None = None,
     window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resample selected topics onto one common time grid.
@@ -1124,6 +1126,7 @@ def build_table(
     if selector.empty:
         raise ValueError("at least one topic selector is required")
     path = _resolve_recording(recording_id, output_dir)
+    time_basis = _reader_basis(path, time_basis, window)
     if path is None:
         return _empty_table_result(
             interval_seconds,
@@ -1231,7 +1234,7 @@ def subscribe_offline(
     topics: list[str] | None = None,
     regex: str | None = None,
     wildcard: str | None = None,
-    time_basis: str = "event",
+    time_basis: str | None = None,
     window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return events matching topic selectors.
@@ -1246,7 +1249,7 @@ def subscribe_offline(
     ``format="summary"`` behave like live ``nt_subscribe``. Missing file
     returns ``{}``. Malformed lines are skipped with a warning to stderr.
 
-    ``time_basis="event"`` (default) filters on NT last-change timestamps.
+    Defaults to the window clock or capture when available, otherwise event.
     ``time_basis="capture"`` uses each event's wall-clock ``capture_time``
     and accepts ISO-8601 or ``+seconds`` bounds relative to capture start;
     legacy recordings without capture timestamps are refused.
@@ -1268,6 +1271,7 @@ def subscribe_offline(
     if selector.empty:
         raise ValueError("at least one topic selector is required")
     path = _resolve_recording(recording_id, output_dir)
+    time_basis = _reader_basis(path, time_basis, window)
     if path is None:
         if not return_meta:
             return {}
@@ -1304,7 +1308,7 @@ def subscribe_offline(
             continue
         if limit is not None and len(out.get(topic, ())) >= limit:
             continue
-        out.setdefault(topic, []).append({"time": t, "value": event.get("value")})
+        out.setdefault(topic, []).append(_sample(event, t))
     rows = sum(len(samples) for samples in out.values())
     if format == "summary":
         out = {topic: summarize(samples) for topic, samples in out.items()}
@@ -1361,6 +1365,7 @@ async def main() -> int:
             output_dir=args.output_dir,
             prefixes=args.prefixes,
             duration=args.duration,
+            max_bytes=None,  # The standalone CLI runs until duration or signal.
         )
 
         # Signal handlers: best-effort. On Windows, loop.add_signal_handler

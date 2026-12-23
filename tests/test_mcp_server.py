@@ -1016,62 +1016,60 @@ async def test_nt_nonblocking_recording_lifecycle(mcp_synced: None, tmp_path) ->
 
 
 @pytest.mark.anyio
-async def test_nt_recording_label_and_idle_stop(mcp_synced: None, tmp_path) -> None:
-    """Labels persist across receipts/listings and idle capture self-stops."""
+async def test_nt_recording_label_and_defaults(mcp_synced: None, tmp_path) -> None:
+    """Labels persist across receipts/listings and file capture defaults to 100 MiB."""
     start = await nt_mcp_server.nt_start_recording(
         topics=[FIXTURE_NAMES[0]],
         output_dir=str(tmp_path),
         label="auto-run",
-        idle_stop_seconds=0.5,
     )
     assert start["started"] is True
     assert start["label"] == "auto-run"
-    assert start["idle_stop_seconds"] == 0.5
+    assert start["max_bytes"] == 104857600
+    assert start["max_rows"] is None
 
     await asyncio.sleep(1.0)
-    assert start["recording_id"] not in nt_mcp_server._recorders
-    assert start["recording_id"] not in nt_mcp_server._recording_tasks
     stop = await nt_mcp_server.nt_stop_recording(start["recording_id"])
     assert stop["stopped"] is True
     assert stop["label"] == "auto-run"
-    assert stop["idle_stopped"] is True
-    assert stop["idle_stop_seconds"] == 0.5
-    assert stop["last_activity_age_seconds"] >= 0.4
+    assert stop["stop_reason"] is None
+    assert stop["bytes_written"] == os.path.getsize(stop["path"])
 
     listed = nt_mcp_server.nt_list_recordings(output_dir=str(tmp_path))
     entry = next(item for item in listed if item["id"] == start["recording_id"])
     assert entry["label"] == "auto-run"
-    assert entry["idle_stopped"] is True
+    assert entry["max_bytes"] == 104857600
     info = nt_mcp_server.nt_get_recording_info(
         recording_id=start["recording_id"], output_dir=str(tmp_path)
     )
     assert info["label"] == "auto-run"
-    assert info["idle_stopped"] is True
-    assert info["last_activity_age_seconds"] >= 0.4
+    assert info["bytes_written"] == stop["bytes_written"]
 
 
 @pytest.mark.anyio
-async def test_nt_recording_idle_timer_resets_on_activity(
-    mcp_synced: None, tmp_path
-) -> None:
-    """A steady event stream prevents the idle watchdog from ending capture."""
-    topic = "/SmartDashboard/idle_reset_num"
-
-    async def churn() -> None:
-        for index in range(12):
-            nt_mcp_server.nt_write_topics({topic: float(index)})
-            await asyncio.sleep(0.15)
-
-    churn_task = asyncio.create_task(churn())
-    start = await nt_mcp_server.nt_start_recording(
-        topics=[topic],
-        output_dir=str(tmp_path),
-        idle_stop_seconds=0.5,
-    )
-    await churn_task
-    stop = await nt_mcp_server.nt_stop_recording(start["recording_id"])
-    assert stop["idle_stopped"] is False
-    assert stop["rows"] >= 1
+@pytest.mark.parametrize("cap, rows", [("max_bytes", 0), ("max_rows", 1)])
+async def test_recording_warning_once(mcp_synced, tmp_path, caplog, cap, rows):
+    async with Client(nt_mcp_server.mcp) as client:
+        tools = {tool.name: tool for tool in await client.list_tools()}
+        assert "idle_stop_seconds" not in tools["nt_start_recording"].inputSchema["properties"]
+        start = await client.call_tool("nt_start_recording", {
+            "topics": [FIXTURE_NAMES[0]], "output_dir": str(tmp_path), cap: 1,
+        })
+        rid = start.structured_content["recording_id"]
+        for _ in range(100):
+            if rid not in nt_mcp_server._recorders:
+                break
+            await asyncio.sleep(0.02)
+        assert rid in caplog.text and cap in caplog.text
+        first = await client.call_tool("nt_connection_info", {})
+        assert rid in first.structured_content["recording_warning"]
+        assert cap in first.content[0].text
+        second = await client.call_tool("nt_connection_info", {})
+        assert "recording_warning" not in second.structured_content
+        stop = await nt_mcp_server.nt_stop_recording(rid)
+        assert stop["stop_reason"] == cap
+        assert stop["rows"] == rows and stop["truncated"]
+        assert stop["bytes_written"] == os.path.getsize(stop["path"])
 
 
 # --- Offline MCP tool tests -------------------------------------------------
@@ -1117,7 +1115,7 @@ async def test_nt_query_single_topic_returns_events(mcp_synced: None, tmp_path) 
     assert isinstance(samples, list)
     assert len(samples) == result["rows"]
     for entry in samples:
-        assert sorted(entry) == ["time", "value"]
+        assert sorted(entry) == ["immediate", "time", "value"]
         assert isinstance(entry["time"], float)
     assert any(entry["value"] == 42.0 for entry in samples)
     json.dumps(result)
@@ -1301,6 +1299,17 @@ def _write_capture_recording(tmp_path) -> str:
         encoding="utf-8",
     )
     return recording.name
+
+
+@pytest.mark.parametrize("output", ["samples", "summary", "windows", "table"])
+def test_recording_default_clock(tmp_path, output):
+    args = dict(recording_id=_write_capture_recording(tmp_path), output_dir=str(tmp_path))
+    result = nt_mcp_server.nt_query_recording(**args, topics=["/x"], output=output)
+    assert result["window"]["basis"] == "capture"
+    info = nt_mcp_server.nt_get_recording_info(**args, include_activity=True)
+    assert info["activity"]["/x"]["first_time"] == 1000
+    info = nt_mcp_server.nt_get_recording_info(**args, include_activity=True, time_basis="event")
+    assert info["activity"]["/x"]["first_time"] == 5000
 
 
 def test_nt_query_recording_capture_time_basis(tmp_path) -> None:
@@ -1490,7 +1499,7 @@ async def test_nt_query_recording_returns_dict(mcp_synced: None, tmp_path) -> No
     for name in FIXTURE_NAMES:
         assert name in topics, f"missing topic {name}"
         for entry in topics[name]:
-            assert sorted(entry) == ["time", "value"]
+            assert sorted(entry) == ["immediate", "time", "value"]
             assert isinstance(entry["time"], float)
     empty = nt_mcp_server.nt_query_recording(
         ["/does/not/exist/"], output_dir=str(tmp_path)
@@ -1923,9 +1932,10 @@ RECEIPT_KEYS = {
     "topics_truncated",
     "truncated",
     "label",
-    "idle_stop_seconds",
-    "idle_stopped",
-    "last_activity_age_seconds",
+    "stop_reason",
+    "bytes_written",
+    "max_bytes",
+    "max_rows",
 }
 
 
@@ -1966,9 +1976,10 @@ def test_recording_receipt_preview_counts(name_length, preview_count) -> None:
         rows=12,
         truncated=False,
         label=None,
-        idle_stop_seconds=None,
-        idle_stopped=False,
-        last_activity_age_seconds=0.0,
+        stop_reason=None,
+        bytes_written=1000,
+        max_bytes=104857600,
+        max_capture_rows=None,
     )
     receipt = nt_mcp_server._recording_receipt(recorder, "receipt.ndjson")
     assert receipt["topics"] == topics[:preview_count]

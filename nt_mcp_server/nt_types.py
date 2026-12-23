@@ -113,14 +113,14 @@ def array_kind(values: list[Any]) -> ArrayKind | None:
 def to_jsonable(value: Any) -> Any:
     """Normalize a value into a JSON-serializable primitive.
 
-    - ``bytes``/``bytearray``/``memoryview`` -> ``None`` (raw NT topics are
-      unsupported; bytes must never leak into tool output).
+    - Buffers without NT schema context become explicit raw markers.
     - numpy scalars -> ``float``/``int``/``bool``/``str`` via casts.
     - numpy arrays -> ``list`` (recursively normalized).
     - ``list``/``tuple``/``dict`` recurse; anything else passes through.
     """
     if isinstance(value, (bytes, bytearray, memoryview)):
-        return None
+        return {"type_str": "raw", "byte_length": memoryview(value).nbytes,
+                "reason": "unsupported_type"}
     if np is not None:
         if isinstance(value, np.bool_):
             return bool(value)

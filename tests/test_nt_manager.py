@@ -204,6 +204,29 @@ async def test_get_returns_bare_typed_values(manager: NTManager) -> None:
 
 
 @pytest.mark.anyio
+async def test_struct_read_and_stream(manager, nt_server):
+    topic = "/Test/Point"
+    nt_server.addSchema("struct:TestPoint", "structschema", "int16 x; int16 y")
+    publisher = nt_server.getRawTopic(topic).publish("struct:TestPoint")
+    try:
+        publisher.set(b"\x01\x00\xfe\xff")
+        nt_server.flush()
+        expected = {"x": 1, "y": -2}
+        for _ in range(50):
+            if await manager.get(topic) == expected:
+                break
+            await asyncio.sleep(0.02)
+        assert await manager.get(topic) == expected
+        stream = manager.subscribe_stream(topics=[topic])
+        try:
+            assert (await asyncio.wait_for(anext(stream), 2))[1] == expected
+        finally:
+            await stream.aclose()
+    finally:
+        publisher.close()
+
+
+@pytest.mark.anyio
 async def test_get_unpublished_topic_is_none(manager: NTManager) -> None:
     """Given an unpublished topic, get() returns None."""
     assert await manager.get("/SmartDashboard/never_published") is None
@@ -229,7 +252,7 @@ async def test_get_multiple_flat_dict_with_none(manager: NTManager) -> None:
     ("Float", "float", 2.5, 2.5),
     ("Double", "double", 7.0, 7.0),
     ("String", "string", "hello", "hello"),
-    ("Raw", "raw", b"bytes", None),
+    ("Raw", "raw", b"bytes", {"type_str": "raw", "byte_length": 5, "reason": "unsupported_type"}),
     ("BooleanArray", "boolean[]", [True, False], [True, False]),
     ("IntegerArray", "int[]", [1, 2], [1, 2]),
     ("FloatArray", "float[]", [1.5, 2.5], [1.5, 2.5]),

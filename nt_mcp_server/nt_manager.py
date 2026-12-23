@@ -17,6 +17,7 @@ from typing import Any
 
 import ntcore
 
+from .nt_structs import decode
 from .nt_types import TopicSelector, array_kind, summarize, to_jsonable, type_warning
 
 try:  # assert_never: typing on 3.11+, typing_extensions on 3.10
@@ -132,6 +133,7 @@ class NTManager:
         self._client_running: bool = False
         self._target: dict[str, Any] | None = None
         self._value_subs: dict[str, ntcore.GenericSubscriber] = {}
+        self._schemas: ntcore.MultiSubscriber | None = None
         self._topics_subscription: tuple[
             ntcore.MultiSubscriber, ntcore.NetworkTableListenerPoller
         ] | None = None
@@ -228,6 +230,9 @@ class NTManager:
             poller.close()
             self._topics_subscription = None
         self._value_subs.clear()
+        if self._schemas is not None:
+            self._schemas.close()
+            self._schemas = None
         self._topics_synced = False
         self._announcement_deadline = None
 
@@ -251,6 +256,7 @@ class NTManager:
                 subscriber, ntcore.EventFlags.kTopic | ntcore.EventFlags.kImmediate
             )
             self._topics_subscription = (subscriber, poller)
+            self._schemas = ntcore.MultiSubscriber(inst, ["/.schema/struct:"])
         return self._topics_subscription
 
     def ensure_topic_store(self) -> None:
@@ -360,6 +366,22 @@ class NTManager:
                 pass
         return value
 
+    def _normalize(self, topic: str, value: Any) -> Any:
+        if not isinstance(value, (bytes, bytearray, memoryview)):
+            return to_jsonable(value)
+        inst = self._instance()
+
+        def schema(name):
+            raw = inst.getEntry("/.schema/struct:" + name).getValue()
+            if not raw.isValid():
+                return None
+            text = raw.value()
+            if isinstance(text, bytes):
+                return text.decode()
+            return text if isinstance(text, str) else ""
+
+        return decode(inst.getTopic(topic).getTypeString() or "raw", bytes(value), schema)
+
     async def get(self, topic: str) -> Any:
         """Return the JSON-normalized value of ``topic`` or ``None``.
 
@@ -368,7 +390,7 @@ class NTManager:
         and polling behavior.
         """
         value = await self._get_value(topic)
-        return to_jsonable(value.value()) if value.isValid() else None
+        return self._normalize(topic, value.value()) if value.isValid() else None
 
     async def get_multiple(self, topics: list[str]) -> dict[str, Any]:
         """Return ``{topic: value}`` for each topic.
@@ -394,7 +416,7 @@ class NTManager:
         for topic in topics:
             snapshot = await self._get_value(topic)
             valid = snapshot.isValid()
-            values[topic] = to_jsonable(snapshot.value()) if valid else None
+            values[topic] = self._normalize(topic, snapshot.value()) if valid else None
             local_time = snapshot.time() if valid else 0
             server_time = snapshot.server_time() if valid else 0
             # In pinned NT Value factories, 1 is a local value's placeholder,
@@ -418,7 +440,7 @@ class NTManager:
         snapshot = await self._get_value(topic)
         if not snapshot.isValid():
             return None, 0
-        return to_jsonable(snapshot.value()), snapshot.time()
+        return self._normalize(topic, snapshot.value()), snapshot.time()
 
     async def wait_for_value(
         self,
@@ -462,7 +484,7 @@ class NTManager:
             after_time_us = max(after_time_us or 0, snapshot.time())
         while True:
             valid = snapshot.isValid()
-            value = to_jsonable(snapshot.value()) if valid else None
+            value = self._normalize(topic, snapshot.value()) if valid else None
             is_newer = after_time_us is None or (
                 valid and snapshot.time() > after_time_us
             )
@@ -612,10 +634,23 @@ class NTManager:
         Prefix and exact-topic lists are ORed internally; different selector
         kinds are ANDed. At least one selector kind is required.
         """
+        events = self.subscribe_events(prefixes, topics, regex, wildcard)
+        try:
+            async for topic, value, timestamp, _ in events:
+                yield topic, value, timestamp
+        finally:
+            await events.aclose()
+
+    async def subscribe_events(
+        self, prefixes=None, topics=None, regex=None, wildcard=None
+    ) -> AsyncIterator[tuple[str, Any, float, bool]]:
+        """Include initial snapshots for consumers that preserve provenance."""
         selector = TopicSelector(prefixes, topics, regex, wildcard)
         if selector.empty:
             raise ValueError("at least one topic selector is required")
         inst = self._instance()
+        started = ntcore._now()
+        seen = set()
         subscriber = ntcore.MultiSubscriber(
             inst, selector.subscription_prefixes, ntcore.PubSubOptions()
         )
@@ -632,10 +667,18 @@ class NTManager:
                         topic = data.topic.getName()
                         if not selector.matches(topic):
                             continue
+                        # Cold subscriptions receive the server's retained value
+                        # as a remote update, after local kImmediate delivery.
+                        timestamp = data.value.last_change()
+                        immediate = event.is_(ntcore.EventFlags.kImmediate) or (
+                            topic not in seen and 0 < timestamp < started
+                        )
+                        seen.add(topic)
                         yield (
                             topic,
-                            to_jsonable(data.value.value()),
-                            data.value.last_change() / 1_000_000.0,
+                            self._normalize(topic, data.value.value()),
+                            timestamp / 1_000_000.0,
+                            immediate,
                         )
                 else:
                     await asyncio.sleep(0.02)
