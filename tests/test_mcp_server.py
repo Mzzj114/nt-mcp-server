@@ -20,7 +20,6 @@ under ``pytest.mark.anyio``.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import time
@@ -52,7 +51,7 @@ async def test_all_tools_publish_safety_annotations() -> None:
     """Every registered tool exposes complete MCP safety annotations."""
     tools = await nt_mcp_server.mcp.list_tools()
 
-    assert len(tools) == 21
+    assert len(tools) == 17
     by_name = {tool.name: tool for tool in tools}
     assert set(by_name) == {
         "nt_connect",
@@ -63,10 +62,6 @@ async def test_all_tools_publish_safety_annotations() -> None:
         "nt_get_topic_info",
         "nt_write_topics",
         "nt_list_topics",
-        "nt_sample",
-        "nt_start_subscription",
-        "nt_poll_subscription",
-        "nt_stop_subscription",
         "nt_start_recording",
         "nt_stop_recording",
         "nt_list_recordings",
@@ -112,18 +107,12 @@ async def test_mcp_schemas_describe_and_validate_parameters() -> None:
         for tool in tools.values():
             for name, parameter in tool.inputSchema.get("properties", {}).items():
                 assert parameter.get("description"), (tool.name, name)
-        sample = tools["nt_sample"].inputSchema["properties"]
-        assert sample["output"]["enum"] == ["summary", "samples"]
-        assert sample["output"]["default"] == "summary"
-        assert "output_dir" not in sample
-        assert sample["duration"]["exclusiveMinimum"] == 0
-        assert sample["duration"]["maximum"] == 60
+        query = tools["nt_query_recording"].inputSchema["properties"]
+        assert query["output"]["enum"] == ["summary", "samples", "windows"]
         read = tools["nt_read_topics"].inputSchema["properties"]
         assert read["include_metadata"]["type"] == "boolean"
         assert read["include_metadata"]["default"] is False
         for name, arguments in [
-            ("nt_sample", {"topics": [FIXTURE_NAMES[0]], "output": "file"}),
-            ("nt_sample", {"topics": [FIXTURE_NAMES[0]], "duration": 0}),
             ("nt_query_recording", {"topics": [FIXTURE_NAMES[0]], "max_rows": -1}),
             ("nt_query_recording", {"topics": [FIXTURE_NAMES[0]], "start": -1}),
             ("nt_query_recording", {"topics": [FIXTURE_NAMES[0]], "output": "invalid"}),
@@ -473,95 +462,6 @@ async def test_nt_recording_writes_file_receipt(mcp_synced: None, tmp_path) -> N
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("output", ["summary", "samples"])
-async def test_nt_sample_shares_budget_with_quiet_topic(mcp_synced: None, output) -> None:
-    noisy = "/Budget/a"
-    quiet = "/Budget/z"
-    nt_mcp_server.nt_write_topics({noisy: "initial", quiet: 42.0})
-
-    async def churn() -> None:
-        for i in range(20):
-            nt_mcp_server.nt_write_topics({noisy: str(i) + "x" * 12_000})
-            await asyncio.sleep(0.05)
-
-    task = asyncio.create_task(churn())
-    try:
-        result = await nt_mcp_server.nt_sample(
-            topics=[noisy, quiet], duration=1.1, output=output, max_rows=8
-        )
-    finally:
-        await task
-    assert result["total_rows"] > 8
-    assert result["truncated"] is True
-    assert len(json.dumps(result)) <= 60_000
-    samples = result["samples"]
-    if output == "summary":
-        assert result["rows"] == 8
-        assert samples[quiet]["count"] == 1
-        assert samples[noisy]["count"] == 7
-    else:
-        assert samples[quiet][0]["value"] == 42.0
-        assert 1 < result["rows"] == len(samples[noisy]) + 1 < 8
-
-
-@pytest.mark.anyio
-async def test_nt_sample_summary_mode_reports_rows(mcp_synced: None) -> None:
-    """output='summary' returns per-topic stats plus rows/truncated."""
-    response = await nt_mcp_server.nt_sample(
-        ["/SmartDashboard/"], duration=1.0, output="summary"
-    )
-    assert response["connected"] is True
-    assert response["truncated"] is False
-    assert response["rows"] >= 1
-    assert response["rows"] == sum(
-        summary["count"] for summary in response["samples"].values()
-    )
-    summary = response["samples"]["/SmartDashboard/test_num"]
-    assert summary["count"] >= 1
-    assert summary["last_value"] == 42.0
-    assert "min" in summary
-    assert len(json.dumps(response)) <= 60_000
-
-
-@pytest.mark.anyio
-async def test_nt_sample_samples_mode_enforces_budget(mcp_synced: None) -> None:
-    """output='samples' on a churned prefix hits max_rows and reports it."""
-    topic = "/SmartDashboard/sub_churn_num"
-
-    async def churn() -> None:
-        for i in range(20):
-            nt_mcp_server.nt_write_topics({topic: float(i)})
-            await asyncio.sleep(0.05)
-
-    churn_task = asyncio.create_task(churn())
-    response = await nt_mcp_server.nt_sample(
-        ["/SmartDashboard/"],
-        duration=1.0,
-        output="samples",
-        limit=30,
-        max_rows=10,
-    )
-    await churn_task
-    assert response["connected"] is True
-    assert response["truncated"] is True
-    assert response["rows"] <= 10
-    assert sum(len(v) for v in response["samples"].values()) == response["rows"]
-    assert all(len(v) <= 30 for v in response["samples"].values())
-    assert len(json.dumps(response)) <= 60_000
-
-
-@pytest.mark.anyio
-async def test_nt_sample_inline_rejects_bare_root_prefix(mcp_synced: None) -> None:
-    """A bare '/' prefix is refused on inline modes with an actionable error."""
-    for output in ("samples", "summary"):
-        response = await nt_mcp_server.nt_sample(["/"], output=output, duration=0.5)
-        assert response["connected"] is True
-        assert "error" in response
-        assert "prefix '/'" in response["error"]
-        assert "nt_start_recording" in response["error"]
-
-
-@pytest.mark.anyio
 async def test_nt_recording_allows_bare_root_prefix(mcp_synced: None, tmp_path) -> None:
     """File recording accepts the root prefix for broad capture."""
     start = await nt_mcp_server.nt_start_recording(["/"], output_dir=str(tmp_path))
@@ -591,69 +491,6 @@ async def test_nt_recording_without_selectors_captures_all(
         output_dir=str(tmp_path), prefix="/SmartDashboard/test_"
     )
     assert set(FIXTURE_NAMES) <= set(info["topics"])
-
-
-@pytest.mark.anyio
-async def test_nt_sample_unknown_output_rejected(mcp_synced: None) -> None:
-    """An unknown output mode returns a structured error listing modes."""
-    response = await nt_mcp_server.nt_sample(
-        ["/SmartDashboard/"], duration=0.5, output="bogus"
-    )
-    assert response["connected"] is True
-    assert "error" in response
-    assert "bogus" in response["error"]
-    for mode in ("summary", "samples"):
-        assert mode in response["error"]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("selectors", "expected"),
-    [
-        (
-            {"topics": ["/SmartDashboard/test_num"]},
-            {"/SmartDashboard/test_num"},
-        ),
-        (
-            {"regex": r"test_(num|str)$"},
-            {"/SmartDashboard/test_num", "/SmartDashboard/test_str"},
-        ),
-        (
-            {"wildcard": "/SmartDashboard/test_arr"},
-            {"/SmartDashboard/test_arr"},
-        ),
-    ],
-)
-async def test_nt_sample_rich_topic_selectors(
-    mcp_synced: None, selectors: dict, expected: set[str]
-) -> None:
-    """Live subscriptions accept exact topics, regex, and wildcard filters."""
-    response = await nt_mcp_server.nt_sample(
-        duration=0.5,
-        output="summary",
-        **selectors,
-    )
-    assert response["connected"] is True
-    assert "error" not in response
-    assert set(response["samples"]) == expected
-
-
-@pytest.mark.anyio
-async def test_nt_sample_selector_validation(mcp_synced: None) -> None:
-    """Missing and malformed selectors return compact structured errors."""
-    missing = await nt_mcp_server.nt_sample(duration=0.1, output="summary")
-    assert "at least one topic selector" in missing["error"]
-
-    invalid = await nt_mcp_server.nt_sample(regex="[", duration=0.1, output="summary")
-    assert "invalid topic regex" in invalid["error"]
-
-    narrowed_root = await nt_mcp_server.nt_sample(
-        prefixes=["/"],
-        regex=r"/SmartDashboard/test_num$",
-        duration=0.5,
-        output="summary",
-    )
-    assert set(narrowed_root["samples"]) == {"/SmartDashboard/test_num"}
 
 
 @pytest.mark.anyio
@@ -955,31 +792,6 @@ async def test_cold_topic_store(mcp_synced, nt_server, first_call):
         assert not wrong["results"][topic] and wrong["warnings"][topic]
         right = nt_mcp_server.nt_write_topics({topic: "ok"}, strict_type_check=True)
         assert right["results"][topic]
-
-
-@pytest.mark.anyio
-async def test_nt_persistent_subscription(mcp_synced: None) -> None:
-    """Persistent subscriptions can be started, polled, and stopped."""
-    start = await nt_mcp_server.nt_start_subscription(
-        topics=["/SmartDashboard/test_num"]
-    )
-    assert start["connected"] is True
-    assert start["started"] is True
-    sub_id = start["subscription_id"]
-
-    # Give the background task a moment to collect the immediate values.
-    await asyncio.sleep(0.5)
-
-    poll = nt_mcp_server.nt_poll_subscription(sub_id)
-    assert poll["connected"] is True
-    assert set(poll["samples"]) == {"/SmartDashboard/test_num"}
-
-    stop = await nt_mcp_server.nt_stop_subscription(sub_id)
-    assert stop["connected"] is True
-    assert stop["stopped"] is True
-
-    missing = nt_mcp_server.nt_poll_subscription(sub_id)
-    assert "error" in missing
 
 
 @pytest.mark.anyio
@@ -1301,7 +1113,18 @@ def _write_capture_recording(tmp_path) -> str:
     return recording.name
 
 
-@pytest.mark.parametrize("output", ["samples", "summary", "windows", "table"])
+def test_query_unknown_output() -> None:
+    result = nt_mcp_server.nt_query_recording(
+        topics=["/x"], recording_id="example.ndjson", output="table"
+    )
+    assert result["recording_id"] == "example.ndjson"
+    assert result["output"] == "table"
+    assert all(mode in result["error"] for mode in ("summary", "samples", "windows"))
+    assert result["rows"] == result["total_rows"] == 0
+    assert result["truncated"] is False
+
+
+@pytest.mark.parametrize("output", ["samples", "summary", "windows"])
 def test_recording_default_clock(tmp_path, output):
     args = dict(recording_id=_write_capture_recording(tmp_path), output_dir=str(tmp_path))
     result = nt_mcp_server.nt_query_recording(**args, topics=["/x"], output=output)
@@ -1357,123 +1180,6 @@ def test_nt_query_recording_capture_time_basis_is_legacy_safe(tmp_path) -> None:
     assert "per-event capture_time" in result["error"]
     assert result["rows"] == 0
     assert result["truncated"] is False
-
-
-def test_nt_query_recording_table(tmp_path) -> None:
-    """Table mode returns aligned rows and echoes the resolved window."""
-    recording = tmp_path / "table.ndjson"
-    events = [
-        {"time": 1000.0, "topic": "/a", "value": 1},
-        {"time": 1001.0, "topic": "/a", "value": 2},
-        {"time": 1002.0, "topic": "/a", "value": 3},
-        {"time": 1000.0, "topic": "/b", "value": 10},
-        {"time": 1002.0, "topic": "/b", "value": 30},
-    ]
-    recording.write_text(
-        "\n".join(json.dumps(event) for event in events), encoding="utf-8"
-    )
-    result = nt_mcp_server.nt_query_recording(
-        topics=["/a", "/b"],
-        recording_id=recording.name,
-        output_dir=str(tmp_path),
-        start=1000.0,
-        end=1003.0,
-        output="table",
-        table_interval_seconds=1.0,
-        table_max_gap_seconds=1.5,
-    )
-    assert result["columns"] == ["/a", "/b"]
-    assert result["rows"] == 3
-    assert result["total_rows"] == 3
-    assert result["truncated"] is False
-    assert result["table"][1] == {
-        "time": 1001.0,
-        "values": {"/a": 2, "/b": 10},
-    }
-    assert result["window"]["basis"] == "event"
-    json.dumps(result)
-
-
-def test_nt_query_recording_table_respects_budget(tmp_path) -> None:
-    """Table clipping is visible through rows/total_rows/truncated."""
-    recording = tmp_path / "table-budget.ndjson"
-    events = [
-        {"time": float(1000 + index), "topic": "/a", "value": index}
-        for index in range(10)
-    ]
-    recording.write_text(
-        "\n".join(json.dumps(event) for event in events), encoding="utf-8"
-    )
-    result = nt_mcp_server.nt_query_recording(
-        topics=["/a"],
-        recording_id=recording.name,
-        output_dir=str(tmp_path),
-        start=1000.0,
-        end=1010.0,
-        output="table",
-        table_interval_seconds=1.0,
-        max_rows=3,
-    )
-    assert result["rows"] == 3
-    assert result["total_rows"] == 10
-    assert result["truncated"] is True
-
-
-def test_nt_query_recording_table_does_not_clip_source_by_limit(tmp_path) -> None:
-    """Table mode keeps every source sample; limit is not a source cap."""
-    recording = tmp_path / "table-source.ndjson"
-    events = [
-        {"time": 1000.0 + index, "topic": "/a", "value": index}
-        for index in range(1500)
-    ]
-    recording.write_text(
-        "\n".join(json.dumps(event) for event in events), encoding="utf-8"
-    )
-    result = nt_mcp_server.nt_query_recording(
-        topics=["/a"],
-        recording_id=recording.name,
-        output_dir=str(tmp_path),
-        start=1000.0,
-        end=2500.0,
-        output="table",
-        table_interval_seconds=2.0,
-        table_max_gap_seconds=2.0,
-        limit=10,
-    )
-    assert result["rows"] == 750
-    assert result["total_rows"] == 750
-    assert result["truncated"] is False
-    assert result["table"][-1]["time"] == 2498.0
-    assert result["table"][-1]["values"]["/a"] == 1498
-
-
-def test_nt_query_recording_table_char_ceiling_trims_columns(tmp_path) -> None:
-    """Long topic names cannot push table output past the 60k ceiling."""
-    topics = [
-        f"/SmartDashboard/{index:03d}/" + "x" * 180 for index in range(500)
-    ]
-    recording = tmp_path / "table-wide.ndjson"
-    with recording.open("w", encoding="utf-8") as file:
-        for topic in topics:
-            file.write(
-                json.dumps({"time": 1000.0, "topic": topic, "value": 1}) + "\n"
-            )
-    result = nt_mcp_server.nt_query_recording(
-        regex=".",
-        recording_id=recording.name,
-        output_dir=str(tmp_path),
-        start=1000.0,
-        end=1001.0,
-        output="table",
-        table_interval_seconds=1.0,
-    )
-    dumped = json.dumps(result)
-    assert len(dumped) <= 60_000
-    assert result["truncated"] is True
-    assert result["columns_truncated"] is True
-    assert result["columns"] == sorted(topics)[: len(result["columns"])]
-    for row in result["table"]:
-        assert set(row["values"]) <= set(result["columns"])
 
 
 @pytest.mark.anyio
@@ -1678,26 +1384,6 @@ def test_recording_query_budgets_apply_to_both_outputs(tmp_path, output) -> None
     assert len(json.dumps(result)) <= 60_000
     assert result["rows"] == (4 if output == "summary" else 3)
     assert result["truncated"] is (output == "samples")
-
-
-@pytest.mark.anyio
-async def test_live_per_topic_limit_reports_clipping(mcp_synced: None) -> None:
-    topic = "/SmartDashboard/per_topic_budget"
-
-    async def churn() -> None:
-        for i in range(20):
-            nt_mcp_server.nt_write_topics({topic: float(i)})
-            await asyncio.sleep(0.025)
-
-    churn_task = asyncio.create_task(churn())
-    try:
-        result = await nt_mcp_server.nt_sample(topics=[topic], duration=0.6, limit=2)
-    finally:
-        await churn_task
-    assert result["rows"] == 2
-    assert result["total_rows"] > 2
-    assert result["truncated"] is True
-    assert result["samples"][topic]["count"] == 2
 
 
 def test_recording_info_filters_and_bounds_topics(tmp_path) -> None:
@@ -2062,57 +1748,6 @@ async def test_recording_failure_is_preserved_for_late_stop(
 
 
 @pytest.mark.anyio
-async def test_budget_samples_mode_max_rows_caps_total_rows(
-    mcp_synced: None,
-) -> None:
-    """(b) output='samples' with max_rows=10 returns at most 10 total rows.
-
-    Given a churning topic guaranteeing more than 10 events on the
-    prefix, When nt_sample collects samples with max_rows=10, Then
-    truncated is True and the summed per-topic rows are exactly the
-    reported rows, capped at 10.
-    """
-    topic = "/SmartDashboard/budget_churn_num"
-
-    async def churn() -> None:
-        for i in range(20):
-            nt_mcp_server.nt_write_topics({topic: float(i)})
-            await asyncio.sleep(0.05)
-
-    churn_task = asyncio.create_task(churn())
-    response = await nt_mcp_server.nt_sample(
-        ["/SmartDashboard/"],
-        duration=1.0,
-        output="samples",
-        max_rows=10,
-    )
-    await churn_task
-    assert response["connected"] is True
-    assert response["truncated"] is True
-    total_rows = sum(len(v) for v in response["samples"].values())
-    assert total_rows <= 10
-    assert response["rows"] == total_rows
-
-
-@pytest.mark.anyio
-async def test_budget_bare_root_summary_returns_structured_error(
-    mcp_synced: None,
-) -> None:
-    """(c) nt_sample(prefixes=['/'], output='summary') refuses inline.
-
-    Given the synced fixture, When a bare '/' prefix is requested with an
-    inline mode, Then the response is a structured error naming the
-    prefix and the sanctioned nt_start_recording escape — never samples.
-    """
-    response = await nt_mcp_server.nt_sample(["/"], output="summary", duration=0.5)
-    assert response["connected"] is True
-    assert "error" in response
-    assert "prefix '/'" in response["error"]
-    assert "nt_start_recording" in response["error"]
-    assert "samples" not in response
-
-
-@pytest.mark.anyio
 async def test_budget_subscribe_offline_max_rows_truncates(
     mcp_synced: None, tmp_path
 ) -> None:
@@ -2194,53 +1829,3 @@ async def test_budget_query_single_topic_limit_reports_true_total(
     assert result["total_rows"] == topic_events
     assert result["truncated"] is (topic_events > 2)
     assert len(result["topics"][topic]) == 2
-
-
-@pytest.mark.anyio
-async def test_budget_worst_case_broad_prefix_stays_under_60k_chars(
-    mcp_synced: None,
-) -> None:
-    """(f) Authoritative worst case: a long broad-prefix window stays <60k.
-
-    Given a churning topic flooding the /SmartDashboard/ prefix with
-    dense rows for the whole window (the churn, not the fixture's static
-    topics, creates the load), When nt_sample samples with the default
-    max_rows=5000 row budget, Then the char guard holds the serialized
-    response under the 60,000-character ceiling with truncated=True.
-    """
-    topic = "/SmartDashboard/budget_flood_num"
-
-    async def flood() -> None:
-        i = 0
-        while True:
-            # 200-element double arrays: each row serializes to ~1.3 KB, so
-            # ~45 rows fill the 60,000-char ceiling. A 0.01s flood reliably
-            # produces far more rows than that inside the 5s window.
-            nt_mcp_server.nt_write_topics({topic: [float(i + j) for j in range(200)]})
-            i += 1
-            await asyncio.sleep(0.01)
-
-    churn_task = asyncio.create_task(flood())
-    try:
-        response = await nt_mcp_server.nt_sample(
-            ["/SmartDashboard/"],
-            duration=5.0,
-            output="samples",
-        )
-    finally:
-        churn_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await churn_task
-
-    dumped = json.dumps(response)
-    assert response["connected"] is True
-    assert response["truncated"] is True
-    assert response["rows"] == sum(len(v) for v in response["samples"].values())
-    # The flood must genuinely threaten the ceiling: each row is a
-    # ~1.3 KB array sample, so the row budget alone (5000 rows) would
-    # serialize to megabytes. This assertion only passes because the
-    # char guard fired and dropped rows.
-    assert response["rows"] > 10
-    assert len(dumped) <= 60_000, (
-        f"worst-case response serialized to {len(dumped)} chars"
-    )

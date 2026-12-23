@@ -291,8 +291,8 @@ def enforce_max_chars(
 
     ``response`` is a JSON-able envelope whose ``container_key`` field holds
     either a flat list of rows or a dict of
-    topic -> list of rows (``nt_query_recording`` topics; ``nt_sample``
-    sample modes). Rows that do not fit the ceiling are dropped; non-list
+    topic -> list of rows (``nt_query_recording`` topics).
+    Rows that do not fit the ceiling are dropped; non-list
     values (summaries) are never touched, and a container with none is
     returned unchanged.
 
@@ -359,7 +359,7 @@ def enforce_max_chars(
     retained = groups[: len(groups) - dropped_topics]
     for topic, row in round_robin_rows(retained):
         survivors = kept_rows[topic]
-        # Preserve the flat table's existing first-row separator allowance.
+        # Preserve the flat list's existing first-row separator allowance.
         cost = len(json.dumps(row)) + (2 if flat or survivors else 0)
         if cost <= remaining:
             remaining -= cost

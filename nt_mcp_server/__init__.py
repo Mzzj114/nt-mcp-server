@@ -7,7 +7,6 @@ lives in the manager. Run with ``uv run nt-mcp-server`` or
 """
 
 import asyncio
-import contextlib
 import datetime
 import json
 import logging
@@ -116,22 +115,6 @@ SelectedRecording = Annotated[
         description="Recording filename; omitted selects the most recently modified recording in the directory."
     ),
 ]
-SubscriptionId = Annotated[
-    str,
-    Field(
-        min_length=1,
-        max_length=128,
-        description="Handle returned by nt_start_subscription.",
-    ),
-]
-NewSubscriptionId = Annotated[
-    str | None,
-    Field(
-        min_length=1,
-        max_length=128,
-        description="Optional subscription handle; omitted generates a UUID.",
-    ),
-]
 SampleInterval = Annotated[
     float | None,
     Field(
@@ -148,16 +131,10 @@ ChangeThreshold = Annotated[
         description="Skip numeric changes at or below this threshold, or unchanged non-numeric values; omitted disables change filtering.",
     ),
 ]
-OutputMode = Annotated[
-    Literal["summary", "samples"],
-    Field(
-        description="summary returns statistics over rows retained after filters and output limits; last_value is the last retained event, not necessarily the value at the end of the window. samples returns timestamp/value rows."
-    ),
-]
 RecordingOutputMode = Annotated[
-    Literal["summary", "samples", "windows", "table"],
+    Literal["summary", "samples", "windows"],
     Field(
-        description="summary returns statistics over retained rows; samples returns timestamp/value rows; windows returns contiguous activity intervals per topic, split when the gap exceeds window_gap_seconds; table resamples selected topics onto one common time grid."
+        description="summary returns statistics over retained rows; samples returns timestamp/value rows; windows returns contiguous activity intervals per topic, split when the gap exceeds window_gap_seconds."
     ),
 ]
 WindowGap = Annotated[
@@ -168,36 +145,12 @@ WindowGap = Annotated[
         description="Maximum quiet gap in seconds between events of the same topic before a new activity window starts.",
     ),
 ]
-TableInterval = Annotated[
-    float,
-    Field(
-        gt=0,
-        allow_inf_nan=False,
-        description="Spacing in seconds of the common time grid used by output='table'.",
-    ),
-]
-TableMaxGap = Annotated[
-    float,
-    Field(
-        ge=0,
-        allow_inf_nan=False,
-        description="Maximum age in seconds of a topic's last sample for output='table'; older values become null.",
-    ),
-]
 RowLimit = Annotated[
     int,
     Field(
         ge=1,
         le=5000,
-        description="Maximum retained events per topic for samples/summary, or windows per topic for windows; table mode is bounded by max_rows and the character ceiling instead.",
-    ),
-]
-OptionalRowLimit = Annotated[
-    int | None,
-    Field(
-        ge=1,
-        le=5000,
-        description="Maximum retained events per topic; omitted uses only the total row budget.",
+        description="Maximum retained events per topic for samples/summary, or windows per topic for windows.",
     ),
 ]
 RowBudget = Annotated[
@@ -259,11 +212,6 @@ TimeBasis = Annotated[
     ),
 ]
 
-# Persistent subscription state. Each subscription is a background asyncio
-# Task consuming ``manager.subscribe_stream`` and appending to a list buffer.
-_subscription_tasks: dict[str, asyncio.Task] = {}
-_subscription_buffers: dict[str, list[dict[str, Any]]] = {}
-
 # Nonblocking file recordings. The recording id is both the public handle
 # and the NDJSON filename, so callers never need to rediscover the file.
 # Completed recordings are reaped by a task done-callback; a small bounded
@@ -292,37 +240,6 @@ class _RecordingWarnings(Middleware):
 
 
 mcp.add_middleware(_RecordingWarnings())
-
-
-async def _consume_subscription(
-    subscription_id: str,
-    prefixes: list[str] | None,
-    topics: list[str] | None,
-    regex: str | None,
-    wildcard: str | None,
-    buffer_size: int,
-) -> None:
-    """Consume the stream for ``subscription_id`` into its buffer."""
-    buffer: list[dict[str, Any]] = []
-    _subscription_buffers[subscription_id] = buffer
-    try:
-        async for topic, value, time_seconds in manager.subscribe_stream(
-            prefixes, topics, regex, wildcard
-        ):
-            buffer.append({"topic": topic, "time": time_seconds, "value": value})
-            if len(buffer) > buffer_size:
-                buffer.pop(0)
-    finally:
-        _subscription_buffers.pop(subscription_id, None)
-
-
-def _stop_all_subscriptions() -> None:
-    """Cancel every persistent subscription."""
-    for task in _subscription_tasks.values():
-        if not task.done():
-            task.cancel()
-    _subscription_tasks.clear()
-    _subscription_buffers.clear()
 
 
 def _request_stop_all_recordings() -> None:
@@ -527,53 +444,6 @@ def _bounded_events(response: dict, key: str, output: str, max_rows: int) -> dic
     return response
 
 
-def _bound_table_response(response: dict, max_chars: int) -> dict:
-    """Trim table columns and rows until the whole envelope fits ``max_chars``.
-
-    ``enforce_max_chars`` can only drop table rows; the sibling ``columns``
-    list is outside its trim-able container, so a recording with many long
-    topic names can exceed the ceiling with zero rows. This first drops the
-    alphabetically-last columns (removing their keys from every row) until
-    the empty-table envelope fits, then lets ``enforce_max_chars`` spend the
-    remaining budget on rows.
-    """
-    columns = list(response.get("columns", []))
-    table = response.get("table", [])
-    probe = dict(response)
-    probe["table"] = []
-    probe["columns"] = columns
-    # Reserve the fields this helper may add so the verified envelope still
-    # fits after they are written.
-    probe["columns_truncated"] = True
-    probe["truncated"] = True
-    size = len(json.dumps(probe))
-    dropped_columns = 0
-    while columns and size > max_chars:
-        removed = columns.pop()
-        dropped_columns += 1
-        # Removing a list element saves its JSON text plus ", ". The estimate
-        # over-subtracts for the final element, so verify below.
-        size -= len(json.dumps(removed)) + 2
-        for row in table:
-            values = row.get("values")
-            if isinstance(values, dict):
-                values.pop(removed, None)
-    probe["columns"] = columns
-    while columns and len(json.dumps(probe)) > max_chars:
-        removed = columns.pop()
-        dropped_columns += 1
-        for row in table:
-            values = row.get("values")
-            if isinstance(values, dict):
-                values.pop(removed, None)
-        probe["columns"] = columns
-    response["columns"] = columns
-    if dropped_columns:
-        response["columns_truncated"] = True
-        response["truncated"] = True
-    return enforce_max_chars(response, "table", max_chars)
-
-
 @mcp.tool(
     annotations={
         "title": "Connect to NetworkTables",
@@ -676,8 +546,7 @@ async def nt_connect(
     }
 )
 def nt_disconnect() -> dict:
-    """Stop the NT4 client and tear down any persistent subscriptions."""
-    _stop_all_subscriptions()
+    """Stop the NT4 client and request that active recordings close."""
     _request_stop_all_recordings()
     manager.disconnect()
     return {"connected": False, "status": "disconnected"}
@@ -735,7 +604,7 @@ async def nt_read_topics(
     acknowledgment of a command on another topic; robot-side clock
     comparisons may require robot-side instrumentation.
     ``nt_get_topic_info`` returns topic type labels/properties, and
-    ``nt_sample`` observes changes over a time window.
+    ``nt_start_recording`` captures changes over a test window.
     """
     if not manager.is_connected():
         return {"connected": False, "error": "NT server disconnected"}
@@ -898,233 +767,6 @@ async def nt_list_topics(
 
 @mcp.tool(
     annotations={
-        "title": "Sample NetworkTables Updates",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": False,
-        "openWorldHint": True,
-    }
-)
-async def nt_sample(
-    prefixes: SelectedPrefixes = None,
-    duration: Annotated[
-        float,
-        Field(
-            gt=0,
-            le=60,
-            allow_inf_nan=False,
-            description="Fixed sampling window in seconds, up to 60; blocks until it ends.",
-        ),
-    ] = 10.0,
-    sample_interval: SampleInterval = None,
-    change_only: ChangeThreshold = None,
-    output: OutputMode = "summary",
-    limit: OptionalRowLimit = None,
-    max_rows: RowBudget = 5000,
-    topics: SelectedTopics = None,
-    regex: RegexFilter = None,
-    wildcard: WildcardFilter = None,
-) -> dict:
-    """Sample selected live updates for a fixed window and return bounded results.
-
-    Receives available initial values followed by incoming value updates;
-    it does not periodically read unchanged values. A quiet topic may have
-    only one sample. Initial NT timestamps can predate this sampling window.
-    ``sample_interval`` filters received events before row limits; it does
-    not set a polling rate or create samples.
-
-    Returns ``samples`` keyed by topic, ``rows``, ``total_rows`` and
-    ``truncated``. Summary mode returns statistics over retained samples;
-    ``last_value`` is the last event retained after filters and output
-    limits, which may precede the end of the window. Samples mode returns
-    timestamp/value rows. Selectors are ANDed across
-    kinds and ORed within lists. A bare "/" prefix is refused.
-    ``nt_start_recording`` captures a human-controlled window to a file;
-    ``nt_start_subscription`` buffers updates for later polling.
-    """
-    if not manager.is_connected():
-        return {"connected": False, "error": "NT server disconnected"}
-    selector, selector_error = _topic_selector(prefixes, topics, regex, wildcard)
-    if selector_error is not None:
-        return {
-            "connected": True,
-            "output": output,
-            "error": selector_error,
-        }
-    assert selector is not None
-    if output not in ("summary", "samples"):
-        return {
-            "connected": True,
-            "output": output,
-            "error": (
-                f"unknown output mode {output!r}; valid modes: 'summary', 'samples'"
-            ),
-        }
-    if selector.bare_root_only:
-        return {
-            "connected": True,
-            "output": output,
-            "error": (
-                "prefix '/' matches every topic; narrow it "
-                "(e.g. '/SmartDashboard/') or use nt_start_recording"
-            ),
-        }
-    # Inline modes: collect raw samples, enforce the total row budget,
-    # then reduce summaries from what survived the clip.
-    samples = await manager.subscribe(
-        prefixes,
-        duration=duration,
-        sample_interval=sample_interval,
-        change_only=change_only,
-        format="samples",
-        limit=None,
-        topics=topics,
-        regex=regex,
-        wildcard=wildcard,
-    )
-    total_rows = sum(len(rows) for rows in samples.values())
-    if limit is not None:
-        samples = {topic: rows[:limit] for topic, rows in samples.items()}
-    return _bounded_events(
-        {"connected": True, "samples": samples, "total_rows": total_rows},
-        "samples",
-        output,
-        max_rows,
-    )
-
-
-@mcp.tool(
-    annotations={
-        "title": "Start Persistent NetworkTables Subscription",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": False,
-        "openWorldHint": True,
-    }
-)
-async def nt_start_subscription(
-    prefixes: SelectedPrefixes = None,
-    subscription_id: NewSubscriptionId = None,
-    buffer_size: Annotated[
-        int,
-        Field(
-            ge=1,
-            le=5000,
-            description="Maximum buffered events; oldest events are discarded when full.",
-        ),
-    ] = 1000,
-    topics: SelectedTopics = None,
-    regex: RegexFilter = None,
-    wildcard: WildcardFilter = None,
-) -> dict:
-    """Open a persistent subscription and start collecting samples.
-
-    Response:
-    ``{"connected": bool, "subscription_id": str, "started": bool}``.
-    Use ``nt_poll_subscription`` to read the buffered samples in later
-    turns, and ``nt_stop_subscription`` to tear it down.
-    ``nt_start_recording`` captures to a file instead; ``nt_sample`` reads
-    a fixed window in one call. Selector kinds are ANDed; list entries ORed.
-    """
-    if not manager.is_connected():
-        return {"connected": False, "error": "NT server disconnected"}
-    _, selector_error = _topic_selector(prefixes, topics, regex, wildcard)
-    if selector_error is not None:
-        return {
-            "connected": True,
-            "started": False,
-            "error": selector_error,
-        }
-    if subscription_id is None:
-        subscription_id = str(uuid.uuid4())
-    if subscription_id in _subscription_tasks:
-        return {
-            "connected": True,
-            "subscription_id": subscription_id,
-            "started": False,
-            "error": "subscription already exists",
-        }
-    task = asyncio.create_task(
-        _consume_subscription(
-            subscription_id,
-            prefixes,
-            topics,
-            regex,
-            wildcard,
-            buffer_size,
-        )
-    )
-    _subscription_tasks[subscription_id] = task
-    return {
-        "connected": True,
-        "subscription_id": subscription_id,
-        "started": True,
-    }
-
-
-@mcp.tool(
-    annotations={
-        "title": "Poll NetworkTables Subscription",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": False,
-        "openWorldHint": True,
-    }
-)
-def nt_poll_subscription(
-    subscription_id: SubscriptionId,
-    clear: Annotated[
-        bool,
-        Field(
-            description="True clears buffered events after polling; False keeps them for another poll."
-        ),
-    ] = True,
-) -> dict:
-    """Return buffered samples for a persistent subscription.
-
-    Response:
-    ``{"connected": bool, "samples": {topic: [{"time", "value"}, ...]}}``.
-    ``clear=True`` empties the buffer after reading.
-    """
-    connected = manager.is_connected()
-    if subscription_id not in _subscription_buffers:
-        return {
-            "connected": connected,
-            "error": f"no subscription with id {subscription_id}",
-        }
-    buffer = _subscription_buffers[subscription_id]
-    samples: dict[str, list[dict]] = {}
-    for item in buffer:
-        samples.setdefault(item["topic"], []).append(
-            {"time": item["time"], "value": item["value"]}
-        )
-    if clear:
-        buffer.clear()
-    return {"connected": connected, "samples": samples}
-
-
-@mcp.tool(
-    annotations={
-        "title": "Stop NetworkTables Subscription",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": True,
-    }
-)
-async def nt_stop_subscription(subscription_id: SubscriptionId) -> dict:
-    """Stop a persistent subscription and free its resources."""
-    task = _subscription_tasks.pop(subscription_id, None)
-    _subscription_buffers.pop(subscription_id, None)
-    if task is not None and not task.done():
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-    return {"connected": manager.is_connected(), "stopped": True}
-
-
-@mcp.tool(
-    annotations={
         "title": "Start NetworkTables Recording",
         "readOnlyHint": False,
         "destructiveHint": False,
@@ -1161,15 +803,13 @@ async def nt_start_recording(
     Use ``nt_stop_recording(recording_id)`` after the human-controlled test
     window. The stop call closes the file and returns the compact receipt;
     do not use offline readers before it reports ``stopped: true``.
-    Records the same initial values and incoming updates as ``nt_sample``;
+    Captures initial values and incoming updates;
     it does not periodically read unchanged values. ``sample_interval``
     filters received events rather than generating periodic readings.
     Selector kinds are ANDed; list entries ORed. With no selectors, records
     every topic (equivalent to ``prefixes=["/"]``). ``label`` is echoed by
     receipts and recordings. ``max_bytes`` or optional ``max_rows`` stops
     capture early and triggers a warning on the next tool response.
-    ``nt_sample`` returns a fixed window inline; ``nt_start_subscription``
-    buffers events for polling.
     """
     if not manager.is_connected():
         return {"connected": False, "error": "NT server disconnected"}
@@ -1404,8 +1044,6 @@ def nt_query_recording(
     wildcard: WildcardFilter = None,
     time_basis: TimeBasis = None,
     window_gap_seconds: WindowGap = 1.0,
-    table_interval_seconds: TableInterval = 0.1,
-    table_max_gap_seconds: TableMaxGap = 1.0,
 ) -> dict:
     """Return selected events from a recording.
 
@@ -1430,27 +1068,21 @@ def nt_query_recording(
     contiguous activity intervals per topic, splitting when the quiet gap
     exceeds ``window_gap_seconds``; each window reports ``start``, ``end``,
     ``duration_seconds``, ``samples`` and ``mean_interval_seconds``.
-    ``output="table"`` resamples selected topics onto a common grid spaced
-    by ``table_interval_seconds``; each row is
-    ``{"time": t, "values": {topic: value | null}}`` and a topic's last
-    sample is reused only within ``table_max_gap_seconds``. Table mode reads
-    every source sample in the window; ``limit`` does not cap per-topic
-    source data there. ``limit`` caps entries per topic for samples/summary
+    ``limit`` caps entries per topic for samples/summary
     and windows per topic for windows; ``max_rows`` caps the total across
     topics. The response always states ``rows``, ``total_rows`` and
     ``truncated`` so clipping is never silent, including per-topic window
     clipping. A bare ``"/"`` prefix is refused; ``nt_get_recording_info``
     discovers topic names for a narrower query. A final character ceiling
-    keeps the whole response under 60,000 serialized characters; table
-    columns trimmed to fit set ``columns_truncated`` and ``truncated``.
+    keeps the whole response under 60,000 serialized characters.
     """
-    if output not in ("summary", "samples", "windows", "table"):
+    if output not in ("summary", "samples", "windows"):
         return {
             "recording_id": recording_id,
             "output": output,
             "error": (
                 f"unknown output mode {output!r}; valid modes: "
-                "'summary', 'samples', 'windows', 'table'"
+                "'summary', 'samples', 'windows'"
             ),
             "rows": 0,
             "total_rows": 0,
@@ -1508,46 +1140,6 @@ def nt_query_recording(
             "total_rows": 0,
             "truncated": False,
         }
-    if output == "table":
-        try:
-            table = nt_recorder.build_table(
-                prefixes=prefixes,
-                recording_id=recording_id,
-                output_dir=dir_,
-                sample_interval=sample_interval,
-                topics=topics,
-                regex=regex,
-                wildcard=wildcard,
-                interval_seconds=table_interval_seconds,
-                max_gap_seconds=table_max_gap_seconds,
-                max_rows=max_rows,
-                time_basis=time_basis,
-                window=window,
-            )
-        except ValueError as exc:
-            return {
-                "recording_id": recording_id,
-                "error": str(exc),
-                "columns": [],
-                "table": [],
-                "rows": 0,
-                "total_rows": 0,
-                "truncated": False,
-            }
-        return _bound_table_response(
-            {
-                "recording_id": recording_id,
-                "window": window,
-                "columns": table["columns"],
-                "table": table["table"],
-                "rows": len(table["table"]),
-                "total_rows": table["total_rows"],
-                "truncated": table["truncated"],
-                "interval_seconds": table["interval_seconds"],
-                "max_gap_seconds": table["max_gap_seconds"],
-            },
-            _MAX_RESPONSE_CHARS,
-        )
     if output == "windows":
         windows = nt_recorder.get_windows(
             prefixes=prefixes,
