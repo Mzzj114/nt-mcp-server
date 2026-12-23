@@ -716,6 +716,62 @@ async def nt_read_topics(
     return {"connected": True, "values": await manager.get_multiple(topics)}
 
 
+def _matches_value(value: Any, expected: Any) -> bool:
+    """Compare JSON values without treating booleans as numbers."""
+    if isinstance(value, bool) or isinstance(expected, bool):
+        return value is expected
+    if isinstance(value, list) and isinstance(expected, list):
+        return len(value) == len(expected) and all(
+            _matches_value(a, b) for a, b in zip(value, expected)
+        )
+    return value == expected
+
+
+@mcp.tool(
+    annotations={
+        "title": "Wait for a NetworkTables Value",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    }
+)
+async def nt_wait_for_value(
+    topic: TopicName,
+    timeout_seconds: Annotated[
+        float, Field(description="Maximum wait in seconds, greater than 0 and at most 60.")
+    ] = 10,
+    match_value: Annotated[
+        Any, Field(description="Require this JSON value; null accepts any valid value.")
+    ] = None,
+    wait_for_change: Annotated[
+        bool, Field(description="Require a newer timestamp than the initial snapshot.")
+    ] = False,
+) -> dict:
+    """Wait for one exact topic, optionally requiring both a match and a new update.
+
+    Timeout returns found=false with the last value and time_us (0 if absent).
+    Local NT microseconds are neither wall-clock nor FPGA time. An update
+    does not acknowledge command execution.
+    """
+    if not manager.is_connected():
+        return {"connected": False, "error": "NT server disconnected"}
+    if not isinstance(topic, str) or not topic.startswith("/") or len(topic) > 2048:
+        return {"connected": True, "error": "Expected one absolute topic name"}
+    if not 0 < timeout_seconds <= 60:
+        return {"connected": True, "error": "timeout_seconds must be in (0, 60]"}
+    result = await manager.wait_for_value(
+        topic,
+        timeout=timeout_seconds,
+        until=None if match_value is None else lambda value: _matches_value(value, match_value),
+        scoped=True,
+        wait_for_change=wait_for_change,
+    )
+    if not manager.is_connected():
+        return {"connected": False, "error": "NT server disconnected"}
+    return {"connected": True, "topic": topic, **result}
+
+
 @mcp.tool(
     annotations={
         "title": "Inspect NetworkTables Topic",

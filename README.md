@@ -61,7 +61,7 @@ Verify the connection with `opencode mcp list`.
 
 ## Tools
 
-The server exposes 20 tools (17 live + 3 offline). Every live response includes a `connected` flag. Reads and writes have separate tools; four `nt_debug_*` tools talk to a robot-side agent instead of to topics (see [Live debug channel](#live-debug-channel)).
+The server exposes 21 tools (18 live + 3 offline). Every live response includes a `connected` flag. Reads and writes have separate tools; four `nt_debug_*` tools talk to a robot-side agent instead of to topics (see [Live debug channel](#live-debug-channel)).
 
 ### Live tools
 
@@ -71,6 +71,7 @@ The server exposes 20 tools (17 live + 3 offline). Every live response includes 
 | `nt_disconnect`         | Stop the client, tear down persistent subscriptions and request active recordings to close.                                                                                                                                                                               |
 | `nt_connection_info`    | Return connection state, remote peers, resolved target and package version.                                                                                                                                                                                               |
 | `nt_read_topics`        | Read one or more exact `topics`. Returns `{connected, values: {topic: value}}`; unknown topics have null values.                                                                                                                                                          |
+| `nt_wait_for_value`     | Wait for one exact `topic` for `timeout_seconds` (default 10, range `(0, 60]`). Set `match_value` for equality and/or `wait_for_change=True` to require a newer update. |
 | `nt_get_topic_info`     | Return one topic's name, NT type and properties, or null if unknown. Like `nt_list_topics`, discovery needs a first published value; an uninitialized publisher can look absent. |
 | `nt_write_topics`       | Publish an `updates` map, including a single-entry map. Returns per-topic `results` and `warnings`. `strict_type_check=True` refuses known type mismatches. Writes are not atomic.                                                                                        |
 | `nt_list_topics`        | Discover live topic names with optional `prefix`, `regex` and `wildcard` filters.                                                                                                                                                                                         |
@@ -237,6 +238,12 @@ python -m robotpy sim
 ```
 
 Then use `nt_connect` with its defaults to connect to `127.0.0.1:5810`.
+
+For example, `nt_wait_for_value(topic="/limelight/tv", match_value=1, wait_for_change=True)`
+waits for a new matching update. Check `found`: a timeout still reports the last
+observed `value`, `topic`, `time_us` and `elapsed_seconds`. With no observation,
+`value` is null and `time_us` is zero. Timestamps use the client's local NT clock
+in microseconds, independent of wall-clock and robot FPGA time.
 
 NT4 deduplicates consecutive identical writes. For repeated triggers, vary the
 value so subscribers see a change. An update or timestamp alone does not

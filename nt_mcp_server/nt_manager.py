@@ -428,14 +428,15 @@ class NTManager:
         until: Callable[[Any], bool] | None = None,
         after_time_us: int | None = None,
         poll_interval: float = 0.01,
+        scoped: bool = False,
+        wait_for_change: bool = False,
     ) -> dict[str, Any]:
         """Poll ``topic`` until ``until(value)`` holds or ``timeout`` elapses.
 
         Returns ``{"found": bool, "value": Any, "time_us": int,
-        "elapsed_seconds": float}``. The first read subscribes to the topic
-        via ``_get_value``; later iterations re-read the local snapshot,
-        yielding via ``await asyncio.sleep(poll_interval)``, so a *new*
-        value is observed rather than merely a valid one. With ``until``
+        "elapsed_seconds": float}``. By default use the existing read cache
+        and its initial synchronization wait. ``scoped`` limits subscription
+        lifetime and the first read to this call's deadline. With ``until``
         set to ``None`` the wait ends as soon as a valid value is seen.
 
         ``after_time_us`` raises the bar from "a valid value" to "a value
@@ -447,22 +448,34 @@ class NTManager:
         """
         start = time.monotonic()
         deadline = start + timeout
-        entry = self._instance().getEntry(topic)
-        snapshot = await self._get_value(topic)
+        if wait_for_change:
+            # An older update may still be in transit when we subscribe.
+            after_time_us = max(after_time_us or 0, ntcore._now())
+        if scoped:
+            subscriber = self._instance().getTopic(topic).genericSubscribe()
+            read = subscriber.get
+            snapshot = read()
+        else:
+            read = self._instance().getEntry(topic).getValue
+            snapshot = await self._get_value(topic)
+        if wait_for_change and snapshot.isValid():
+            after_time_us = max(after_time_us or 0, snapshot.time())
         while True:
             valid = snapshot.isValid()
             value = to_jsonable(snapshot.value()) if valid else None
             is_newer = after_time_us is None or (
                 valid and snapshot.time() > after_time_us
             )
-            if valid and is_newer and (until is None or until(value)):
+            now = time.monotonic()
+            if (not scoped or now < deadline) and valid and is_newer and (
+                until is None or until(value)
+            ):
                 return {
                     "found": True,
                     "value": value,
                     "time_us": snapshot.time(),
                     "elapsed_seconds": time.monotonic() - start,
                 }
-            now = time.monotonic()
             if now >= deadline:
                 return {
                     "found": False,
@@ -470,8 +483,8 @@ class NTManager:
                     "time_us": snapshot.time() if valid else 0,
                     "elapsed_seconds": now - start,
                 }
-            await asyncio.sleep(poll_interval)
-            snapshot = entry.getValue()
+            await asyncio.sleep(min(poll_interval, deadline - now))
+            snapshot = read()
 
     def _announcement_wait(self, topic: str) -> Iterator[float]:
         """Share one bounded cold-start wait across sync and async lookups."""
