@@ -20,8 +20,7 @@ Package `nt_mcp_server/` (the NT and recording layers stay strictly layered — 
 - `nt_types.py` — value normalization (`to_jsonable`), homogeneous-list classification, summaries. Pure, no connection state.
 - `nt_structs.py` — decode packed WPILib structs and arrays using NTManager's schema lookup. Opaque bytes yield `{type_str, byte_length, reason}` markers.
 - `nt_debug.py` — `DebugClient`: the client half of the robot debug protocol — process-unique request ids, request/response correlation over `/Debug/Req`/`/Debug/Resp`, and the `Beat`/`ActiveRequest` timeout diagnosis. Imports `NTManager`; no FastMCP.
-- `debug_agent.py` — the robot-side `DebugAgent`, vendored into a robot project by `nt-debug-install`. Services one request per `periodic()`, runs code, and keeps the runtime log ring. Imports only the standard library + `ntcore`; **never imports `nt_mcp_server`**.
-- `debug_install.py` — the `nt-debug-install` CLI: copies `debug_agent.py` into a project root and reports drift with `--check`.
+- `debug_agent.py` — the robot-side `DebugAgent`, copied into a robot project root next to `robot.py`. Services one request per `periodic()`, runs code, and keeps the runtime log ring. Imports only the standard library + `ntcore`; **never imports `nt_mcp_server`**.
 
 17 tools = 14 live + 3 offline (`nt_list_recordings`, `nt_get_recording_info`, `nt_query_recording`). The live tools include `nt_wait_for_value`, the four `nt_debug_*` tools (see Debug channel below) and a nonblocking `nt_start_recording` / `nt_stop_recording` pair for human-controlled test windows. **Every live tool response carries a top-level `connected` flag; disconnected reads return `{"connected": false, "error": ...}` instead.**
 
@@ -61,8 +60,8 @@ rejected.
 Four tools drive a robot-side agent: `nt_debug_status` (token-exempt liveness
 and config), `nt_debug_run` (execute Python in a persistent namespace),
 `nt_debug_inspect`, and `nt_debug_logs`. The
-agent is `debug_agent.py`, vendored into the robot project with
-`uv run nt-debug-install --project <robot project>`, then constructed once in
+agent is `debug_agent.py`, copied into the robot project root next to
+`robot.py`, then constructed once in
 `robot.py` (`DebugAgent(self)` as the last line of `robotInit()`) and serviced
 by calling `self.debug.periodic()` at the end of `robotPeriodic()` — that call
 is what consumes requests (the runtime guard also services one if

@@ -60,11 +60,10 @@ The fixture must run only in simulation, including while disabled. Use a nonbloc
 
 Keep the fixture independent of actuators. Allow time for subscription and scheduling; use observed changes and ranges instead of requiring exact delivery rates. `Echo` proves robot-side observation of a fresh value. Reading back `Input` alone is insufficient.
 
-For debug coverage, from `$server` run:
+For debug coverage, from `$server` copy the agent into `$sim`:
 
 ```powershell
-uv run nt-debug-install --project "$sim"
-uv run nt-debug-install --project "$sim" --check
+Copy-Item "$server\nt_mcp_server\debug_agent.py" "$sim\debug_agent.py"
 ```
 
 Inspect the detached `robot.py` before wiring. The older `DebugConsole` uses `/Debug/Cmd` and `/Debug/Out`. Replace its import and construction in the worktree with the installed `DebugAgent`, passing the robot and the temporary token from the simulation environment. Construct it once at the end of `robotInit`; retain exactly one `self.debug.periodic()` at the end of `robotPeriodic`. Do not start both consoles. Confirm the legacy console is absent before exposing debug tools.

@@ -59,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if (project / "debug_agent.py").is_file() is False:
         print(
-            "ERROR: debug_agent.py is not installed; run nt-debug-install first",
+            "ERROR: debug_agent.py not found in project root; copy nt_mcp_server/debug_agent.py first",
             file=sys.stderr,
         )
         return 1
