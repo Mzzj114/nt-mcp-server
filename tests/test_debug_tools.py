@@ -784,6 +784,18 @@ async def test_run_tool_bounds_the_logs_it_drains(
 
 
 @pytest.mark.anyio
+async def test_run_bounds_escaped_exception_message(debug_session: AgentDriver) -> None:
+    response = await nt_mcp_server.nt_debug_run(
+        r"raise ValueError('\U0001f680' * 8192)"
+    )
+    assert response["exception"]["type"] == "ValueError"
+    assert len(json.dumps(response)) <= 60_000
+    assert response["truncated"] is True
+    assert response["exception"]["message"].startswith("\U0001f680")
+    assert response["exception"]["traceback"]
+
+
+@pytest.mark.anyio
 async def test_run_tool_bounds_escaped_output_and_keeps_the_drained_record(
     debug_session: AgentDriver,
 ) -> None:

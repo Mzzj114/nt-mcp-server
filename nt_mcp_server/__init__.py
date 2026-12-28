@@ -1270,11 +1270,18 @@ def _trim_debug_fields(response: dict, touched: set[str]) -> bool:
             changed = True
     exception = response.get("exception")
     if isinstance(exception, dict):
-        value, hit = _halve_text(exception.get("traceback"))
-        if hit:
-            exception["traceback"] = value
-            touched.add("exception")
-            changed = True
+        # Escaping can put a single agent-clipped message over the JSON budget.
+        for key in ("traceback", "message"):
+            text = exception.get(key)
+            if not isinstance(text, str):
+                continue
+            if key == "message" and len(text) <= _DEBUG_LONG_TEXT_THRESHOLD:
+                continue
+            value, hit = _halve_text(text)
+            if hit:
+                exception[key] = value
+                touched.add("exception")
+                changed = True
     for key in ("records", "logs"):
         items = response.get(key)
         if not isinstance(items, list):
