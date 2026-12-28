@@ -1,0 +1,2055 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>nt-mcp-server — Architecture Diagram</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --bg-elev: #111827;
+      --bg-panel: #151e2e;
+      --bg-card: #1a2438;
+      --border: #26344d;
+      --border-strong: #364a6e;
+      --text: #e6edf7;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
+
+      --accent-mcp: #38bdf8;
+      --accent-mcp-bg: rgba(56, 189, 248, 0.10);
+      --accent-rec: #34d399;
+      --accent-rec-bg: rgba(52, 211, 153, 0.10);
+      --accent-dbg: #a78bfa;
+      --accent-dbg-bg: rgba(167, 139, 250, 0.10);
+      --accent-nt: #fbbf24;
+      --accent-nt-bg: rgba(251, 191, 36, 0.10);
+      --accent-pure: #818cf8;
+      --accent-pure-bg: rgba(129, 140, 248, 0.10);
+      --accent-robot: #fb7185;
+      --accent-robot-bg: rgba(251, 113, 133, 0.10);
+      --accent-ext: #94a3b8;
+      --accent-ext-bg: rgba(148, 163, 184, 0.09);
+      --accent-wall: #f43f5e;
+
+      --svg-bg: #0d1422;
+      --svg-grid: rgba(148, 163, 184, 0.055);
+      --svg-box-fill: #131c2e;
+      --svg-sub-fill: #0f1726;
+      --svg-frame-fill: rgba(17, 24, 39, 0.65);
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+      --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+    }
+
+    [data-theme="light"] {
+      --bg: #f4f7fb;
+      --bg-elev: #ffffff;
+      --bg-panel: #ffffff;
+      --bg-card: #f8fafc;
+      --border: #d7e0ec;
+      --border-strong: #b6c5da;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-dim: #64748b;
+
+      --accent-mcp: #0284c7;
+      --accent-mcp-bg: rgba(2, 132, 199, 0.08);
+      --accent-rec: #059669;
+      --accent-rec-bg: rgba(5, 150, 105, 0.08);
+      --accent-dbg: #7c3aed;
+      --accent-dbg-bg: rgba(124, 58, 237, 0.08);
+      --accent-nt: #d97706;
+      --accent-nt-bg: rgba(217, 119, 6, 0.09);
+      --accent-pure: #4f46e5;
+      --accent-pure-bg: rgba(79, 70, 229, 0.08);
+      --accent-robot: #e11d48;
+      --accent-robot-bg: rgba(225, 29, 72, 0.08);
+      --accent-ext: #475569;
+      --accent-ext-bg: rgba(71, 85, 105, 0.07);
+      --accent-wall: #dc2626;
+
+      --svg-bg: #f8fafd;
+      --svg-grid: rgba(15, 23, 42, 0.05);
+      --svg-box-fill: #ffffff;
+      --svg-sub-fill: #f1f5f9;
+      --svg-frame-fill: rgba(241, 245, 249, 0.72);
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, pre, .mono {
+      font-family: var(--font-mono);
+    }
+
+    /* Top Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: color-mix(in srgb, var(--bg-elev) 90%, transparent);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .header-inner {
+      max-width: 1520px;
+      margin: 0 auto;
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-mark {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent-mcp), var(--accent-dbg));
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-weight: 800;
+      font-size: 14px;
+      letter-spacing: -0.5px;
+      box-shadow: 0 4px 14px rgba(56, 189, 248, 0.25);
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .version-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--accent-mcp-bg);
+      color: var(--accent-mcp);
+      border: 1px solid color-mix(in srgb, var(--accent-mcp) 35%, transparent);
+      font-family: var(--font-mono);
+    }
+
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .header-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .nav-tabs {
+      display: flex;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 3px;
+      gap: 2px;
+    }
+
+    .nav-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .nav-tab:hover { color: var(--text); }
+    .nav-tab.active {
+      background: var(--accent-mcp);
+      color: #fff;
+    }
+
+    .icon-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 7px 11px;
+      border-radius: 8px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    .icon-btn:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-panel);
+    }
+
+    /* Main Container */
+    main {
+      max-width: 1520px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+    }
+
+    /* Metric strip */
+    .stats-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+
+    .stat-card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .stat-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      font-weight: 700;
+    }
+
+    .stat-value {
+      font-size: 16px;
+      font-weight: 700;
+      font-family: var(--font-mono);
+    }
+
+    .stat-sub {
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    /* Sections */
+    .view-section {
+      display: none;
+    }
+    .view-section.active {
+      display: block;
+    }
+
+    /* Toolbar for main architecture view */
+    .diagram-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      padding: 10px 14px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    .filter-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .filter-label {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-dim);
+      margin-right: 4px;
+    }
+
+    .filter-pill {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.15s ease;
+    }
+
+    .filter-pill .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+    }
+
+    .filter-pill:hover {
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    .filter-pill.active {
+      background: var(--accent-mcp-bg);
+      border-color: var(--accent-mcp);
+      color: var(--text);
+    }
+
+    .hint-text {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Architecture Workspace: SVG + Inspector */
+    .arch-workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 330px;
+      gap: 16px;
+      align-items: start;
+    }
+
+    @media (max-width: 1180px) {
+      .arch-workspace {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .diagram-frame {
+      background: var(--svg-bg);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: var(--shadow);
+      position: relative;
+    }
+
+    .diagram-scroll {
+      overflow-x: auto;
+      padding: 8px;
+    }
+
+    svg.arch-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 960px;
+      user-select: none;
+    }
+
+    /* SVG interactive styles */
+    .arch-node {
+      cursor: pointer;
+      transition: opacity 0.2s ease, filter 0.2s ease;
+    }
+
+    .arch-node:hover .node-card {
+      filter: brightness(1.08);
+    }
+
+    .arch-node.selected .node-card {
+      stroke-width: 2.5px !important;
+      filter: drop-shadow(0 0 10px rgba(56, 189, 248, 0.35));
+    }
+
+    .arch-edge {
+      transition: opacity 0.2s ease, stroke-width 0.2s ease;
+    }
+
+    .dimmed {
+      opacity: 0.16 !important;
+    }
+
+    .highlighted-edge {
+      stroke-width: 2.6px !important;
+      opacity: 1 !important;
+    }
+
+    /* Inspector Panel */
+    .inspector {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: var(--shadow);
+      position: sticky;
+      top: 78px;
+    }
+
+    .inspector-badge {
+      display: inline-block;
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      padding: 3px 8px;
+      border-radius: 6px;
+      margin-bottom: 8px;
+    }
+
+    .inspector h2 {
+      margin: 0 0 4px;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .inspector-path {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .inspector p {
+      margin: 0 0 12px;
+      font-size: 12.8px;
+      color: var(--text-muted);
+    }
+
+    .inspector-section-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      margin: 12px 0 6px;
+    }
+
+    .inspector-list {
+      margin: 0;
+      padding-left: 16px;
+      font-size: 12.2px;
+      color: var(--text);
+    }
+
+    .inspector-list li {
+      margin-bottom: 5px;
+    }
+
+    .inspector-list code {
+      font-size: 11.2px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: var(--accent-mcp);
+    }
+
+    .rule-callout {
+      margin-top: 12px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      background: rgba(244, 63, 94, 0.09);
+      border: 1px solid rgba(244, 63, 94, 0.3);
+      font-size: 11.8px;
+      color: var(--text);
+    }
+
+    .rule-callout strong {
+      color: var(--accent-wall);
+    }
+
+    .legend-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      padding: 10px 16px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-panel);
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .legend-swatch {
+      width: 11px;
+      height: 11px;
+      border-radius: 3px;
+    }
+
+    /* Flows Section */
+    .flow-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .flow-card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: var(--shadow);
+    }
+
+    .flow-card-header {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .flow-card-header h3 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+    }
+
+    .flow-card-header span {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .flow-svg-wrap {
+      background: var(--svg-bg);
+      overflow-x: auto;
+      padding: 14px;
+    }
+
+    .flow-svg-wrap svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 880px;
+    }
+
+    /* Reference Section */
+    .ref-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 20px;
+    }
+
+    .panel-card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: var(--shadow);
+    }
+
+    .panel-card h3 {
+      margin: 0 0 12px;
+      font-size: 15.5px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .tool-filters {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    table.tools-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+
+    table.tools-table th {
+      text-align: left;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-dim);
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border-strong);
+    }
+
+    table.tools-table td {
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    table.tools-table tr:last-child td { border-bottom: none; }
+
+    .tag {
+      display: inline-block;
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 5px;
+      font-family: var(--font-mono);
+      white-space: nowrap;
+    }
+
+    .tag-live { background: var(--accent-mcp-bg); color: var(--accent-mcp); }
+    .tag-offline { background: var(--accent-rec-bg); color: var(--accent-rec); }
+    .tag-debug { background: var(--accent-dbg-bg); color: var(--accent-dbg); }
+    .tag-sync { background: var(--accent-ext-bg); color: var(--text-muted); }
+    .tag-async { background: var(--accent-nt-bg); color: var(--accent-nt); }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 16px;
+    }
+
+    .boundary-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent-wall);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+
+    .boundary-card h4 {
+      margin: 0 0 4px;
+      font-size: 13.5px;
+      font-family: var(--font-mono);
+    }
+
+    .boundary-card p {
+      margin: 0;
+      font-size: 12.3px;
+      color: var(--text-muted);
+    }
+
+    .limits-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 10px;
+    }
+
+    .limit-item {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+    }
+
+    .limit-item .val {
+      font-family: var(--font-mono);
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--accent-nt);
+    }
+
+    .limit-item .name {
+      font-size: 12px;
+      font-weight: 600;
+      margin-top: 2px;
+    }
+
+    .limit-item .desc {
+      font-size: 11.3px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    @media print {
+      header { position: static; }
+      .header-controls, .diagram-toolbar { display: none !important; }
+      .view-section { display: block !important; margin-bottom: 24px; }
+      .arch-workspace { grid-template-columns: 1fr; }
+      .inspector { position: static; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <div class="brand">
+        <div class="brand-mark">NT4</div>
+        <div>
+          <h1>nt-mcp-server <span class="version-pill">v0.3.0</span></h1>
+          <p>Layered Architecture — FRC NetworkTables 4 MCP Server, Recorder, Struct Decoder &amp; Robot Debug Agent</p>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <div class="nav-tabs" role="tablist">
+          <button class="nav-tab active" data-view="architecture" role="tab" aria-selected="true">System Architecture</button>
+          <button class="nav-tab" data-view="flows" role="tab" aria-selected="false">Data Flows &amp; Protocols</button>
+          <button class="nav-tab" data-view="reference" role="tab" aria-selected="false">Tools, Boundaries &amp; Limits</button>
+        </div>
+        <button class="icon-btn" id="exportSvgBtn" title="Download primary architecture diagram as SVG">↓ SVG</button>
+        <button class="icon-btn" id="themeToggle" title="Toggle light/dark theme">☀ Theme</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Summary Strip -->
+    <section class="stats-strip" aria-label="Architecture summary">
+      <div class="stat-card">
+        <span class="stat-label">MCP Surface</span>
+        <span class="stat-value" style="color: var(--accent-mcp)">17 Tools</span>
+        <span class="stat-sub">14 live (NT4) + 3 offline (NDJSON)</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Core Package</span>
+        <span class="stat-value" style="color: var(--accent-pure)">7 Modules</span>
+        <span class="stat-sub">~4,900 LOC across 4 strict layers</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Transport Stack</span>
+        <span class="stat-value" style="color: var(--accent-nt)">stdio ↔ NT4</span>
+        <span class="stat-sub">FastMCP 3.4.7 • pyntcore 2026.2.2</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Response Guard</span>
+        <span class="stat-value" style="color: var(--accent-rec)">60,000 chars</span>
+        <span class="stat-sub">5,000 max rows • 100 MiB capture cap</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Robot Debug Agent</span>
+        <span class="stat-value" style="color: var(--accent-robot)">Standalone</span>
+        <span class="stat-sub">0 server imports • 200-entry log ring</span>
+      </div>
+    </section>
+
+    <!-- VIEW 1: SYSTEM ARCHITECTURE -->
+    <section id="view-architecture" class="view-section active">
+      <div class="diagram-toolbar">
+        <div class="filter-group">
+          <span class="filter-label">Highlight Flow:</span>
+          <button class="filter-pill active" data-flow="all"><span class="dot" style="background: var(--text)"></span>All Layers</button>
+          <button class="filter-pill" data-flow="telemetry"><span class="dot" style="background: var(--accent-mcp)"></span>Live Telemetry</button>
+          <button class="filter-pill" data-flow="structs"><span class="dot" style="background: var(--accent-pure)"></span>Struct Decoding</button>
+          <button class="filter-pill" data-flow="recording"><span class="dot" style="background: var(--accent-rec)"></span>Recording &amp; Offline</button>
+          <button class="filter-pill" data-flow="debug"><span class="dot" style="background: var(--accent-dbg)"></span>Robot Debug Channel</button>
+          <button class="filter-pill" data-flow="boundaries"><span class="dot" style="background: var(--accent-wall)"></span>Isolation Boundaries</button>
+        </div>
+        <span class="hint-text">Click any module in the diagram to inspect responsibilities, APIs &amp; constraints.</span>
+      </div>
+
+      <div class="arch-workspace">
+        <div class="diagram-frame">
+          <div class="diagram-scroll">
+            <svg id="archSvg" class="arch-svg" viewBox="0 0 1360 856" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="nt-mcp-server layered architecture diagram">
+              <defs>
+                <!-- Subtle Blueprint Grid -->
+                <pattern id="gridPattern" width="24" height="24" patternUnits="userSpaceOnUse">
+                  <path d="M 24 0 L 0 0 0 24" fill="none" stroke="var(--svg-grid)" stroke-width="1" />
+                </pattern>
+
+                <!-- Arrowheads -->
+                <marker id="arrow-mcp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-mcp)" />
+                </marker>
+                <marker id="arrow-rec" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-rec)" />
+                </marker>
+                <marker id="arrow-dbg" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-dbg)" />
+                </marker>
+                <marker id="arrow-nt" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-nt)" />
+                </marker>
+                <marker id="arrow-pure" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-pure)" />
+                </marker>
+                <marker id="arrow-robot" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-robot)" />
+                </marker>
+                <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--text-dim)" />
+                </marker>
+              </defs>
+
+              <!-- Canvas Background -->
+              <rect width="1360" height="856" fill="var(--svg-bg)" />
+              <rect width="1360" height="856" fill="url(#gridPattern)" />
+
+              <!-- ============================================================ -->
+              <!-- ZONE CONTAINERS                                              -->
+              <!-- ============================================================ -->
+
+              <!-- Host Process Outer Frame -->
+              <g data-zone="server">
+                <rect x="256" y="20" width="668" height="816" rx="14" fill="var(--svg-frame-fill)" stroke="var(--border-strong)" stroke-width="1.5" />
+                <text x="274" y="44" fill="var(--text)" font-size="13" font-weight="700" letter-spacing="0.02em">HOST PROCESS — nt-mcp-server</text>
+                <text x="906" y="44" text-anchor="end" fill="var(--text-dim)" font-size="11" font-family="var(--font-mono)">uv run nt-mcp-server  |  Python ≥3.10</text>
+              </g>
+
+              <!-- Robot Process Outer Frame -->
+              <g data-zone="robot">
+                <rect x="1064" y="20" width="276" height="816" rx="14" fill="var(--svg-frame-fill)" stroke="color-mix(in srgb, var(--accent-robot) 45%, var(--border))" stroke-width="1.5" />
+                <text x="1082" y="44" fill="var(--accent-robot)" font-size="12.5" font-weight="700" letter-spacing="0.02em">ROBOT / ROBOTPY SIM</text>
+                <text x="1322" y="44" text-anchor="end" fill="var(--text-dim)" font-size="10.5" font-family="var(--font-mono)">roboRIO or 127.0.0.1</text>
+              </g>
+
+              <!-- ============================================================ -->
+              <!-- EDGES / ARROWS (drawn beneath boundary pills)                -->
+              <!-- ============================================================ -->
+
+              <!-- MCP Clients <-> __init__.py (stdio JSON-RPC) -->
+              <g class="arch-edge" data-flows="all telemetry structs recording debug">
+                <line x1="216" y1="146" x2="274" y2="146" stroke="var(--accent-mcp)" stroke-width="2" marker-start="url(#arrow-mcp)" marker-end="url(#arrow-mcp)" />
+                <rect x="223" y="121" width="44" height="17" rx="4" fill="var(--svg-bg)" />
+                <text x="245" y="133" text-anchor="middle" fill="var(--accent-mcp)" font-size="10" font-weight="700" font-family="var(--font-mono)">stdio</text>
+                <text x="245" y="164" text-anchor="middle" fill="var(--text-dim)" font-size="9.5">MCP</text>
+              </g>
+
+              <!-- Disk Storage <-> nt_recorder.py -->
+              <g class="arch-edge" data-flows="all recording">
+                <line x1="216" y1="364" x2="274" y2="364" stroke="var(--accent-rec)" stroke-width="2" marker-start="url(#arrow-rec)" marker-end="url(#arrow-rec)" />
+                <text x="245" y="352" text-anchor="middle" fill="var(--accent-rec)" font-size="9.5" font-weight="700" font-family="var(--font-mono)">R / W</text>
+                <text x="245" y="381" text-anchor="middle" fill="var(--text-dim)" font-size="9">NDJSON</text>
+              </g>
+
+              <!-- Env Config -> Server (dashed) -->
+              <g class="arch-edge" data-flows="all recording debug">
+                <path d="M 216 544 L 244 544 L 244 422 L 274 422" fill="none" stroke="var(--text-dim)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arrow-muted)" />
+                <text x="236" y="538" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">env</text>
+              </g>
+
+              <!-- Layer 1 -> Layer 2 left (nt_recorder) -->
+              <g class="arch-edge" data-flows="all recording">
+                <line x1="400" y1="238" x2="400" y2="274" stroke="var(--accent-rec)" stroke-width="2" marker-end="url(#arrow-rec)" />
+                <rect x="294" y="247" width="98" height="16" rx="4" fill="var(--svg-bg)" />
+                <text x="390" y="258.5" text-anchor="end" fill="var(--accent-rec)" font-size="9.5" font-family="var(--font-mono)">capture &amp; query</text>
+              </g>
+
+              <!-- Layer 1 -> Layer 2 right (nt_debug) -->
+              <g class="arch-edge" data-flows="all debug">
+                <line x1="780" y1="238" x2="780" y2="274" stroke="var(--accent-dbg)" stroke-width="2" marker-end="url(#arrow-dbg)" />
+                <rect x="788" y="247" width="92" height="16" rx="4" fill="var(--svg-bg)" />
+                <text x="790" y="258.5" text-anchor="start" fill="var(--accent-dbg)" font-size="9.5" font-family="var(--font-mono)">DebugClient()</text>
+              </g>
+
+              <!-- Layer 1 -> Layer 3 center gutter (nt_manager) -->
+              <g class="arch-edge" data-flows="all telemetry structs">
+                <line x1="590" y1="238" x2="590" y2="478" stroke="var(--accent-mcp)" stroke-width="2" marker-end="url(#arrow-mcp)" />
+                <rect x="577" y="330" width="26" height="84" rx="5" fill="var(--svg-bg)" stroke="var(--border)" stroke-width="0.8" />
+                <text x="590" y="372" text-anchor="middle" fill="var(--accent-mcp)" font-size="9.5" font-weight="700" font-family="var(--font-mono)" transform="rotate(-90 590 372)">manager.*</text>
+              </g>
+
+              <!-- Layer 2 left (nt_recorder) -> Layer 3 (nt_manager) -->
+              <g class="arch-edge" data-flows="all recording">
+                <line x1="426" y1="450" x2="426" y2="478" stroke="var(--accent-rec)" stroke-width="2" marker-end="url(#arrow-rec)" />
+                <text x="418" y="468" text-anchor="end" fill="var(--accent-rec)" font-size="9.5" font-family="var(--font-mono)">subscribe_events()</text>
+              </g>
+
+              <!-- Layer 2 right (nt_debug) -> Layer 3 (nt_manager) -->
+              <g class="arch-edge" data-flows="all debug">
+                <line x1="754" y1="450" x2="754" y2="478" stroke="var(--accent-dbg)" stroke-width="2" marker-end="url(#arrow-dbg)" />
+                <text x="762" y="468" text-anchor="start" fill="var(--accent-dbg)" font-size="9.5" font-family="var(--font-mono)">set / wait_for_value</text>
+              </g>
+
+              <!-- Layer 1 & 2 -> nt_types rail (left inner margin x=267) -->
+              <g class="arch-edge" data-flows="all recording telemetry">
+                <path d="M 280 218 L 267 218 L 267 738 L 274 738" fill="none" stroke="var(--accent-pure)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arrow-pure)" />
+                <line x1="280" y1="406" x2="267" y2="406" stroke="var(--accent-pure)" stroke-width="1.3" stroke-dasharray="4 3" />
+              </g>
+
+              <!-- Layer 3 (nt_manager) -> Layer 4 left (nt_types) -->
+              <g class="arch-edge" data-flows="all telemetry recording">
+                <line x1="400" y1="632" x2="400" y2="676" stroke="var(--accent-pure)" stroke-width="2" marker-end="url(#arrow-pure)" />
+                <rect x="282" y="646" width="112" height="16" rx="4" fill="var(--svg-bg)" />
+                <text x="392" y="657.5" text-anchor="end" fill="var(--accent-pure)" font-size="9.2" font-family="var(--font-mono)">to_jsonable / sel</text>
+              </g>
+
+              <!-- Layer 3 (nt_manager) -> Layer 4 right (nt_structs) -->
+              <g class="arch-edge" data-flows="all structs telemetry recording">
+                <line x1="780" y1="632" x2="780" y2="676" stroke="var(--accent-pure)" stroke-width="2" marker-end="url(#arrow-pure)" />
+                <rect x="786" y="646" width="116" height="16" rx="4" fill="var(--svg-bg)" />
+                <text x="788" y="657.5" text-anchor="start" fill="var(--accent-pure)" font-size="9.2" font-family="var(--font-mono)">decode(bytes, sch)</text>
+              </g>
+
+              <!-- Layer 3 (nt_manager) <-> NT4 Bus (ONLY server wire point!) -->
+              <g class="arch-edge" data-flows="all telemetry structs recording debug">
+                <line x1="900" y1="556" x2="944" y2="556" stroke="var(--accent-nt)" stroke-width="2.6" marker-start="url(#arrow-nt)" marker-end="url(#arrow-nt)" />
+                <text x="922" y="546" text-anchor="middle" fill="var(--accent-nt)" font-size="9.5" font-weight="700" font-family="var(--font-mono)">NT4</text>
+              </g>
+
+              <!-- NT4 Bus -> Robot Code (Telemetry) -->
+              <g class="arch-edge" data-flows="all telemetry recording">
+                <line x1="1038" y1="138" x2="1078" y2="138" stroke="var(--accent-nt)" stroke-width="2" marker-start="url(#arrow-nt)" marker-end="url(#arrow-nt)" />
+              </g>
+
+              <!-- NT4 Bus -> Robot Code (Struct Schemas) -->
+              <g class="arch-edge" data-flows="all structs">
+                <line x1="1038" y1="210" x2="1078" y2="210" stroke="var(--accent-pure)" stroke-width="2" marker-end="url(#arrow-pure)" marker-start="url(#arrow-pure)" />
+              </g>
+
+              <!-- NT4 Bus <-> DebugAgent (/Debug/*) -->
+              <g class="arch-edge" data-flows="all debug">
+                <line x1="1038" y1="556" x2="1078" y2="556" stroke="var(--accent-dbg)" stroke-width="2.2" marker-start="url(#arrow-dbg)" marker-end="url(#arrow-dbg)" />
+              </g>
+
+              <!-- Robot Code <-> DebugAgent (periodic + loop guard) -->
+              <g class="arch-edge" data-flows="all debug">
+                <line x1="1116" y1="256" x2="1116" y2="306" stroke="var(--accent-robot)" stroke-width="1.8" marker-end="url(#arrow-robot)" />
+                <text x="1123" y="270" text-anchor="start" fill="var(--accent-robot)" font-size="9" font-family="var(--font-mono)">periodic()</text>
+                <line x1="1288" y1="306" x2="1288" y2="256" stroke="var(--accent-dbg)" stroke-width="1.8" stroke-dasharray="3 2" marker-end="url(#arrow-dbg)" />
+                <text x="1281" y="270" text-anchor="end" fill="var(--accent-dbg)" font-size="9" font-family="var(--font-mono)">loop guard</text>
+              </g>
+
+              <!-- ============================================================ -->
+              <!-- ISOLATION BOUNDARY LINES (drawn over arrows for clean pills) -->
+              <!-- ============================================================ -->
+              <g class="arch-edge" data-flows="all boundaries">
+                <!-- Boundary 1: No FastMCP below Layer 1 -->
+                <line x1="272" y1="256" x2="908" y2="256" stroke="var(--accent-wall)" stroke-width="1.3" stroke-dasharray="6 4" opacity="0.85" />
+                <rect x="448" y="246" width="284" height="20" rx="10" fill="var(--svg-bg)" stroke="var(--accent-wall)" stroke-width="1" />
+                <text x="590" y="259.5" text-anchor="middle" fill="var(--accent-wall)" font-size="9.8" font-weight="700" font-family="var(--font-mono)">BOUNDARY: NO FastMCP IMPORTS BELOW</text>
+
+                <!-- Boundary 2: Pure computation below Layer 3 -->
+                <line x1="272" y1="656" x2="908" y2="656" stroke="var(--accent-wall)" stroke-width="1.3" stroke-dasharray="6 4" opacity="0.85" />
+                <rect x="442" y="646" width="296" height="20" rx="10" fill="var(--svg-bg)" stroke="var(--accent-wall)" stroke-width="1" />
+                <text x="590" y="659.5" text-anchor="middle" fill="var(--accent-wall)" font-size="9.8" font-weight="700" font-family="var(--font-mono)">BOUNDARY: PURE HELPERS — NO NT4 STATE</text>
+
+                <!-- Boundary 3: Robot-side standalone copy -->
+                <line x1="1080" y1="286" x2="1324" y2="286" stroke="var(--accent-wall)" stroke-width="1.3" stroke-dasharray="6 4" opacity="0.85" />
+                <rect x="1142" y="276" width="120" height="20" rx="10" fill="var(--svg-bg)" stroke="var(--accent-wall)" stroke-width="1" />
+                <text x="1202" y="289.5" text-anchor="middle" fill="var(--accent-wall)" font-size="9.2" font-weight="700" font-family="var(--font-mono)">STANDALONE COPY</text>
+              </g>
+
+              <!-- ============================================================ -->
+              <!-- LEFT COLUMN: EXTERNAL ACTORS & STORAGE                       -->
+              <!-- ============================================================ -->
+
+              <!-- MCP Clients -->
+              <g class="arch-node" data-id="clients" data-flows="all telemetry structs recording debug">
+                <rect class="node-card" x="20" y="66" width="196" height="172" rx="11" fill="var(--svg-box-fill)" stroke="var(--accent-mcp)" stroke-width="1.6" />
+                <rect x="20" y="66" width="196" height="30" rx="11" fill="var(--accent-mcp-bg)" />
+                <rect x="20" y="84" width="196" height="12" fill="var(--accent-mcp-bg)" />
+                <text x="34" y="86" fill="var(--accent-mcp)" font-size="11.5" font-weight="700">AI AGENT / MCP CLIENTS</text>
+                <text x="34" y="118" fill="var(--text)" font-size="12" font-weight="600">Claude Code • Codex</text>
+                <text x="34" y="135" fill="var(--text)" font-size="12" font-weight="600">OpenCode • MCP Hosts</text>
+                <rect x="32" y="149" width="172" height="76" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="42" y="167" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-mono)">JSON-RPC over stdio</text>
+                <text x="42" y="184" fill="var(--text-dim)" font-size="10">• Launches via uv / uvx</text>
+                <text x="42" y="199" fill="var(--text-dim)" font-size="10">• Calls 17 typed tools</text>
+                <text x="42" y="214" fill="var(--text-dim)" font-size="10">• Dual-NIC on robot Wi-Fi</text>
+              </g>
+
+              <!-- Local Disk Storage -->
+              <g class="arch-node" data-id="storage" data-flows="all recording">
+                <rect class="node-card" x="20" y="276" width="196" height="174" rx="11" fill="var(--svg-box-fill)" stroke="var(--accent-rec)" stroke-width="1.6" />
+                <rect x="20" y="276" width="196" height="30" rx="11" fill="var(--accent-rec-bg)" />
+                <rect x="20" y="294" width="196" height="12" fill="var(--accent-rec-bg)" />
+                <text x="34" y="296" fill="var(--accent-rec)" font-size="11.5" font-weight="700">RECORDING STORAGE</text>
+                <text x="34" y="324" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-mono)">./recordings/ (local disk)</text>
+                <rect x="32" y="335" width="172" height="48" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="42" y="352" fill="var(--accent-rec)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">nt-record-*.ndjson</text>
+                <text x="42" y="368" fill="var(--text-dim)" font-size="9.5">time, capture_time, topic,</text>
+                <text x="42" y="379" fill="var(--text-dim)" font-size="9.5">value, immediate?</text>
+                <rect x="32" y="390" width="172" height="48" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="42" y="407" fill="var(--accent-rec)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">*.meta.json (v1 sidecar)</text>
+                <text x="42" y="423" fill="var(--text-dim)" font-size="9.5">wall duration, event span,</text>
+                <text x="42" y="434" fill="var(--text-dim)" font-size="9.5">label, caps, stop_reason</text>
+              </g>
+
+              <!-- Environment Configuration -->
+              <g class="arch-node" data-id="config" data-flows="all recording debug">
+                <rect class="node-card" x="20" y="482" width="196" height="124" rx="11" fill="var(--svg-box-fill)" stroke="var(--border-strong)" stroke-width="1.5" />
+                <rect x="20" y="482" width="196" height="28" rx="11" fill="var(--accent-ext-bg)" />
+                <rect x="20" y="498" width="196" height="12" fill="var(--accent-ext-bg)" />
+                <text x="34" y="500" fill="var(--text)" font-size="11" font-weight="700">ENV CONFIGURATION</text>
+                <text x="32" y="530" fill="var(--accent-rec)" font-size="10.5" font-weight="600" font-family="var(--font-mono)">NT_RECORDINGS_DIR</text>
+                <text x="32" y="544" fill="var(--text-dim)" font-size="10">Default: ./recordings</text>
+                <text x="32" y="570" fill="var(--accent-dbg)" font-size="10.5" font-weight="600" font-family="var(--font-mono)">NT_DEBUG_TOKEN</text>
+                <text x="32" y="584" fill="var(--text-dim)" font-size="10">Shared secret for debug ops</text>
+              </g>
+
+              <!-- Verification & Skills -->
+              <g class="arch-node" data-id="tests" data-flows="all">
+                <rect class="node-card" x="20" y="636" width="196" height="176" rx="11" fill="var(--svg-box-fill)" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="4 2" />
+                <rect x="20" y="636" width="196" height="28" rx="11" fill="var(--accent-ext-bg)" />
+                <rect x="20" y="652" width="196" height="12" fill="var(--accent-ext-bg)" />
+                <text x="34" y="654" fill="var(--text)" font-size="11" font-weight="700">TESTS, TOOLS &amp; SKILLS</text>
+                <text x="32" y="683" fill="var(--text)" font-size="11" font-weight="600" font-family="var(--font-mono)">tests/ (7 suites)</text>
+                <text x="32" y="698" fill="var(--text-dim)" font-size="9.8">Real in-process NT4 servers</text>
+                <text x="32" y="711" fill="var(--text-dim)" font-size="9.8">on :5810 • No conftest.py</text>
+                <text x="32" y="736" fill="var(--text)" font-size="11" font-weight="600" font-family="var(--font-mono)">integration/ &amp; tools/</text>
+                <text x="32" y="751" fill="var(--text-dim)" font-size="9.8">e2e_check, mcp_client_check</text>
+                <text x="32" y="776" fill="var(--text)" font-size="11" font-weight="600" font-family="var(--font-mono)">skills/nt-mcp-workflow</text>
+                <text x="32" y="791" fill="var(--text-dim)" font-size="9.8">Agent workflow playbooks</text>
+              </g>
+
+              <!-- ============================================================ -->
+              <!-- CENTER COLUMN: 4-LAYER SERVER ARCHITECTURE                   -->
+              <!-- ============================================================ -->
+
+              <!-- LAYER 1: __init__.py -->
+              <g class="arch-node" data-id="init" data-flows="all telemetry structs recording debug boundaries">
+                <rect class="node-card" x="280" y="66" width="620" height="172" rx="12" fill="var(--svg-box-fill)" stroke="var(--accent-mcp)" stroke-width="1.8" />
+                <rect x="280" y="66" width="620" height="32" rx="12" fill="var(--accent-mcp-bg)" />
+                <rect x="280" y="86" width="620" height="12" fill="var(--accent-mcp-bg)" />
+                <text x="296" y="87" fill="var(--accent-mcp)" font-size="12" font-weight="700">LAYER 1 — MCP INTERFACE</text>
+                <text x="488" y="87" fill="var(--text)" font-size="11.5" font-family="var(--font-mono)">nt_mcp_server/__init__.py</text>
+                <rect x="782" y="73" width="104" height="18" rx="9" fill="rgba(244,63,94,0.14)" stroke="var(--accent-wall)" stroke-width="0.9" />
+                <text x="834" y="85.5" text-anchor="middle" fill="var(--accent-wall)" font-size="9.5" font-weight="700" font-family="var(--font-mono)">NO ntcore</text>
+
+                <!-- 5 tool-group mini cards -->
+                <rect x="294" y="108" width="112" height="74" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="303" y="124" fill="var(--accent-mcp)" font-size="10" font-weight="700">Connection (3)</text>
+                <text x="303" y="140" fill="var(--text-muted)" font-size="9.3" font-family="var(--font-mono)">nt_connect</text>
+                <text x="303" y="154" fill="var(--text-muted)" font-size="9.3" font-family="var(--font-mono)">nt_disconnect</text>
+                <text x="303" y="168" fill="var(--text-muted)" font-size="9.3" font-family="var(--font-mono)">nt_connection_info</text>
+
+                <rect x="414" y="108" width="118" height="74" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="423" y="124" fill="var(--accent-mcp)" font-size="10" font-weight="700">Live I/O (5)</text>
+                <text x="423" y="139" fill="var(--text-muted)" font-size="9.1" font-family="var(--font-mono)">nt_read_topics</text>
+                <text x="423" y="151" fill="var(--text-muted)" font-size="9.1" font-family="var(--font-mono)">nt_write_topics</text>
+                <text x="423" y="163" fill="var(--text-muted)" font-size="9.1" font-family="var(--font-mono)">nt_wait_for_value</text>
+                <text x="423" y="175" fill="var(--text-muted)" font-size="9.1" font-family="var(--font-mono)">info • list_topics</text>
+
+                <rect x="540" y="108" width="108" height="74" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="549" y="124" fill="var(--accent-rec)" font-size="10" font-weight="700">Record (2)</text>
+                <text x="549" y="142" fill="var(--text-muted)" font-size="9.2" font-family="var(--font-mono)">nt_start_rec*</text>
+                <text x="549" y="158" fill="var(--text-muted)" font-size="9.2" font-family="var(--font-mono)">nt_stop_rec*</text>
+                <text x="549" y="173" fill="var(--text-dim)" font-size="8.8">async tasks</text>
+
+                <rect x="656" y="108" width="114" height="74" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="665" y="124" fill="var(--accent-rec)" font-size="10" font-weight="700">Offline (3)</text>
+                <text x="665" y="140" fill="var(--text-muted)" font-size="9.1" font-family="var(--font-mono)">nt_list_rec*</text>
+                <text x="665" y="154" fill="var(--text-muted)" font-size="9.1" font-family="var(--font-mono)">nt_get_rec_info</text>
+                <text x="665" y="168" fill="var(--text-muted)" font-size="9.1" font-family="var(--font-mono)">nt_query_rec*</text>
+
+                <rect x="778" y="108" width="108" height="74" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="787" y="124" fill="var(--accent-dbg)" font-size="10" font-weight="700">Debug (4)</text>
+                <text x="787" y="139" fill="var(--text-muted)" font-size="9.1" font-family="var(--font-mono)">nt_debug_status</text>
+                <text x="787" y="151" fill="var(--text-muted)" font-size="9.1" font-family="var(--font-mono)">nt_debug_run</text>
+                <text x="787" y="163" fill="var(--text-muted)" font-size="9.1" font-family="var(--font-mono)">nt_debug_inspect</text>
+                <text x="787" y="175" fill="var(--text-muted)" font-size="9.1" font-family="var(--font-mono)">nt_debug_logs</text>
+
+                <!-- Bottom middleware / guards strip -->
+                <rect x="294" y="191" width="592" height="35" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="306" y="212" fill="var(--text-muted)" font-size="10.2">
+                  <tspan fill="var(--accent-mcp)" font-weight="700">FastMCP("NetworkTables")</tspan>
+                  <tspan>  •  _RecordingWarnings middleware  •  Task reaper (20-receipt cache)  •  60k-char &amp; 5k-row guards</tspan>
+                </text>
+              </g>
+
+              <!-- LAYER 2 LEFT: nt_recorder.py -->
+              <g class="arch-node" data-id="recorder" data-flows="all recording boundaries">
+                <rect class="node-card" x="280" y="276" width="292" height="174" rx="12" fill="var(--svg-box-fill)" stroke="var(--accent-rec)" stroke-width="1.8" />
+                <rect x="280" y="276" width="292" height="30" rx="12" fill="var(--accent-rec-bg)" />
+                <rect x="280" y="294" width="292" height="12" fill="var(--accent-rec-bg)" />
+                <text x="294" y="296" fill="var(--accent-rec)" font-size="11.5" font-weight="700">LAYER 2 — RECORDING &amp; REPLAY</text>
+                <text x="294" y="324" fill="var(--text)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">nt_recorder.py</text>
+                <text x="558" y="324" text-anchor="end" fill="var(--text-dim)" font-size="10" font-family="var(--font-mono)">765 LOC</text>
+
+                <rect x="292" y="334" width="268" height="48" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="302" y="350" fill="var(--accent-rec)" font-size="10.5" font-weight="700">Recorder (async live capture)</text>
+                <text x="302" y="365" fill="var(--text-muted)" font-size="9.7">Line-flushed NDJSON + .meta.json • 100 MiB cap</text>
+                <text x="302" y="376" fill="var(--text-dim)" font-size="9.3">StreamDecimator • stop_event • immediate tagging</text>
+
+                <rect x="292" y="388" width="268" height="50" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="302" y="404" fill="var(--accent-rec)" font-size="10.5" font-weight="700">Offline Readers (sync, no NT needed)</text>
+                <text x="302" y="419" fill="var(--text-muted)" font-size="9.6">list_recordings • get_recording_info(activity)</text>
+                <text x="302" y="431" fill="var(--text-dim)" font-size="9.3">describe_window • subscribe_offline • get_windows</text>
+              </g>
+
+              <!-- LAYER 2 RIGHT: nt_debug.py -->
+              <g class="arch-node" data-id="debug_client" data-flows="all debug boundaries">
+                <rect class="node-card" x="608" y="276" width="292" height="174" rx="12" fill="var(--svg-box-fill)" stroke="var(--accent-dbg)" stroke-width="1.8" />
+                <rect x="608" y="276" width="292" height="30" rx="12" fill="var(--accent-dbg-bg)" />
+                <rect x="608" y="294" width="292" height="12" fill="var(--accent-dbg-bg)" />
+                <text x="622" y="296" fill="var(--accent-dbg)" font-size="11.5" font-weight="700">LAYER 2 — DEBUG CLIENT</text>
+                <text x="622" y="324" fill="var(--text)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">nt_debug.py</text>
+                <text x="886" y="324" text-anchor="end" fill="var(--text-dim)" font-size="10" font-family="var(--font-mono)">470 LOC</text>
+
+                <rect x="620" y="334" width="268" height="48" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="630" y="350" fill="var(--accent-dbg)" font-size="10.5" font-weight="700">DebugClient (request / status)</text>
+                <text x="630" y="365" fill="var(--text-muted)" font-size="9.7">Per-loop asyncio.Lock • Unique session-N IDs</text>
+                <text x="630" y="376" fill="var(--text-dim)" font-size="9.3">640 KB payload limit • NT_DEBUG_TOKEN attach</text>
+
+                <rect x="620" y="388" width="268" height="50" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="630" y="404" fill="var(--accent-dbg)" font-size="10.5" font-weight="700">Timeout Diagnosis Engine</text>
+                <text x="630" y="419" fill="var(--text-muted)" font-size="9.6">Correlates /Debug/ActiveRequest + /Debug/Beat</text>
+                <text x="630" y="431" fill="var(--text-dim)" font-size="9.3">still_running • loop_stalled • agent_not_installed</text>
+              </g>
+
+              <!-- LAYER 3: nt_manager.py -->
+              <g class="arch-node" data-id="manager" data-flows="all telemetry structs recording debug boundaries">
+                <rect class="node-card" x="280" y="482" width="620" height="150" rx="12" fill="var(--svg-box-fill)" stroke="var(--accent-nt)" stroke-width="1.8" />
+                <rect x="280" y="482" width="620" height="32" rx="12" fill="var(--accent-nt-bg)" />
+                <rect x="280" y="502" width="620" height="12" fill="var(--accent-nt-bg)" />
+                <text x="296" y="503" fill="var(--accent-nt)" font-size="12" font-weight="700">LAYER 3 — PURE NT4 CLIENT</text>
+                <text x="498" y="503" fill="var(--text)" font-size="11.5" font-family="var(--font-mono)">nt_mcp_server/nt_manager.py</text>
+                <rect x="756" y="489" width="130" height="18" rx="9" fill="var(--accent-nt-bg)" stroke="var(--accent-nt)" stroke-width="0.9" />
+                <text x="821" y="501.5" text-anchor="middle" fill="var(--accent-nt)" font-size="9.5" font-weight="700" font-family="var(--font-mono)">SOLE ntcore LAYER</text>
+
+                <!-- 3 internal boxes -->
+                <rect x="294" y="524" width="190" height="94" rx="8" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="304" y="542" fill="var(--accent-nt)" font-size="10.5" font-weight="700">Lifecycle &amp; Discovery</text>
+                <text x="304" y="558" fill="var(--text-muted)" font-size="9.6">• Lazy NTInstance.getDefault()</text>
+                <text x="304" y="572" fill="var(--text-muted)" font-size="9.6">• team_number XOR server_ip</text>
+                <text x="304" y="586" fill="var(--text-muted)" font-size="9.6">• topicsOnly "/" subscription</text>
+                <text x="304" y="600" fill="var(--text-muted)" font-size="9.6">• /.schema/struct: subscriber</text>
+
+                <rect x="494" y="524" width="194" height="94" rx="8" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="504" y="542" fill="var(--accent-nt)" font-size="10.5" font-weight="700">Value I/O &amp; Waits</text>
+                <text x="504" y="558" fill="var(--text-muted)" font-size="9.6">• Cached GenericSubscribers</text>
+                <text x="504" y="572" fill="var(--text-muted)" font-size="9.6">• Atomic Value + metadata read</text>
+                <text x="504" y="586" fill="var(--text-muted)" font-size="9.6">• wait_for_value (scoped/change)</text>
+                <text x="504" y="600" fill="var(--text-muted)" font-size="9.6">• Type-checked set (bool→int)</text>
+
+                <rect x="698" y="524" width="188" height="94" rx="8" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="708" y="542" fill="var(--accent-nt)" font-size="10.5" font-weight="700">Streaming &amp; Decimation</text>
+                <text x="708" y="558" fill="var(--text-muted)" font-size="9.6">• subscribe_events() async gen</text>
+                <text x="708" y="572" fill="var(--text-muted)" font-size="9.6">• kValueAll | kImmediate flags</text>
+                <text x="708" y="586" fill="var(--text-muted)" font-size="9.6">• StreamDecimator (shared)</text>
+                <text x="708" y="600" fill="var(--text-muted)" font-size="9.6">• _normalize() → types/structs</text>
+              </g>
+
+              <!-- LAYER 4 LEFT: nt_types.py -->
+              <g class="arch-node" data-id="types" data-flows="all telemetry recording boundaries">
+                <rect class="node-card" x="280" y="680" width="292" height="136" rx="12" fill="var(--svg-box-fill)" stroke="var(--accent-pure)" stroke-width="1.8" />
+                <rect x="280" y="680" width="292" height="30" rx="12" fill="var(--accent-pure-bg)" />
+                <rect x="280" y="698" width="292" height="12" fill="var(--accent-pure-bg)" />
+                <text x="294" y="700" fill="var(--accent-pure)" font-size="11.5" font-weight="700">LAYER 4 — TYPES &amp; BUDGETS</text>
+                <text x="294" y="727" fill="var(--text)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">nt_types.py</text>
+                <text x="558" y="727" text-anchor="end" fill="var(--text-dim)" font-size="10" font-family="var(--font-mono)">384 LOC</text>
+                <text x="294" y="747" fill="var(--text-muted)" font-size="10">• <tspan font-family="var(--font-mono)" fill="var(--text)">TopicSelector</tspan> (OR lists, AND kinds)</text>
+                <text x="294" y="764" fill="var(--text-muted)" font-size="10">• <tspan font-family="var(--font-mono)" fill="var(--text)">to_jsonable</tspan> (opt numpy) • <tspan font-family="var(--font-mono)" fill="var(--text)">array_kind</tspan></text>
+                <text x="294" y="781" fill="var(--text-muted)" font-size="10">• <tspan font-family="var(--font-mono)" fill="var(--text)">summarize</tspan> + <tspan font-family="var(--font-mono)" fill="var(--text)">timing_stats</tspan> (Hz, gaps, std)</text>
+                <text x="294" y="798" fill="var(--text-muted)" font-size="10">• <tspan font-family="var(--font-mono)" fill="var(--text)">enforce_max_chars</tspan> + round-robin clip</text>
+              </g>
+
+              <!-- LAYER 4 RIGHT: nt_structs.py -->
+              <g class="arch-node" data-id="structs" data-flows="all structs telemetry recording boundaries">
+                <rect class="node-card" x="608" y="680" width="292" height="136" rx="12" fill="var(--svg-box-fill)" stroke="var(--accent-pure)" stroke-width="1.8" />
+                <rect x="608" y="680" width="292" height="30" rx="12" fill="var(--accent-pure-bg)" />
+                <rect x="608" y="698" width="292" height="12" fill="var(--accent-pure-bg)" />
+                <text x="622" y="700" fill="var(--accent-pure)" font-size="11.5" font-weight="700">LAYER 4 — STRUCT DECODER</text>
+                <text x="622" y="727" fill="var(--text)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">nt_structs.py</text>
+                <text x="886" y="727" text-anchor="end" fill="var(--text-dim)" font-size="10" font-family="var(--font-mono)">129 LOC</text>
+                <text x="622" y="747" fill="var(--text-muted)" font-size="10">• <tspan font-family="var(--font-mono)" fill="var(--text)">decode(type_str, bytes, schema)</tspan></text>
+                <text x="622" y="764" fill="var(--text-muted)" font-size="10">• WPILib <tspan font-family="var(--font-mono)" fill="var(--text)">struct:Name</tspan> &amp; <tspan font-family="var(--font-mono)" fill="var(--text)">struct:Name[]</tspan></text>
+                <text x="622" y="781" fill="var(--text-muted)" font-size="10">• Nested structs, bitfields, @lru_cache(128)</text>
+                <text x="622" y="798" fill="var(--text-muted)" font-size="10">• Markers: missing / invalid schema / payload</text>
+              </g>
+
+              <!-- ============================================================ -->
+              <!-- NT4 TRANSPORT BUS (BETWEEN HOST AND ROBOT)                   -->
+              <!-- ============================================================ -->
+              <g class="arch-node" data-id="nt4_bus" data-flows="all telemetry structs recording debug">
+                <rect class="node-card" x="948" y="66" width="90" height="748" rx="12" fill="var(--svg-box-fill)" stroke="var(--accent-nt)" stroke-width="1.6" stroke-dasharray="6 3" />
+                <rect x="948" y="66" width="90" height="44" rx="12" fill="var(--accent-nt-bg)" />
+                <rect x="948" y="96" width="90" height="14" fill="var(--accent-nt-bg)" />
+                <text x="993" y="86" text-anchor="middle" fill="var(--accent-nt)" font-size="11.5" font-weight="800">NT4 BUS</text>
+                <text x="993" y="101" text-anchor="middle" fill="var(--text-dim)" font-size="9.5" font-family="var(--font-mono)">TCP :5810</text>
+
+                <!-- Telemetry lane pill -->
+                <rect x="955" y="120" width="76" height="58" rx="7" fill="var(--svg-sub-fill)" stroke="var(--accent-nt)" stroke-width="1" />
+                <text x="993" y="138" text-anchor="middle" fill="var(--accent-nt)" font-size="9.3" font-weight="700">Telemetry</text>
+                <text x="993" y="152" text-anchor="middle" fill="var(--text-dim)" font-size="8.4" font-family="var(--font-mono)">/SmartDash*</text>
+                <text x="993" y="164" text-anchor="middle" fill="var(--text-dim)" font-size="8.4" font-family="var(--font-mono)">/limelight/*</text>
+
+                <!-- Schema lane pill -->
+                <rect x="955" y="190" width="76" height="52" rx="7" fill="var(--svg-sub-fill)" stroke="var(--accent-pure)" stroke-width="1" />
+                <text x="993" y="209" text-anchor="middle" fill="var(--accent-pure)" font-size="9.3" font-weight="700">Schemas</text>
+                <text x="993" y="223" text-anchor="middle" fill="var(--text-dim)" font-size="8.2" font-family="var(--font-mono)">/.schema/</text>
+                <text x="993" y="234" text-anchor="middle" fill="var(--text-dim)" font-size="8.2" font-family="var(--font-mono)">struct:*</text>
+
+                <!-- Internal vertical bus line -->
+                <line x1="993" y1="242" x2="993" y2="512" stroke="var(--border-strong)" stroke-width="1.5" stroke-dasharray="3 3" />
+
+                <!-- Debug lane pill -->
+                <rect x="955" y="512" width="76" height="104" rx="7" fill="var(--svg-sub-fill)" stroke="var(--accent-dbg)" stroke-width="1" />
+                <text x="993" y="529" text-anchor="middle" fill="var(--accent-dbg)" font-size="9.3" font-weight="700">/Debug/*</text>
+                <text x="993" y="545" text-anchor="middle" fill="var(--text-muted)" font-size="8.5" font-family="var(--font-mono)">Req</text>
+                <text x="993" y="559" text-anchor="middle" fill="var(--text-muted)" font-size="8.5" font-family="var(--font-mono)">Resp</text>
+                <text x="993" y="573" text-anchor="middle" fill="var(--text-muted)" font-size="8.5" font-family="var(--font-mono)">Beat</text>
+                <text x="993" y="587" text-anchor="middle" fill="var(--text-muted)" font-size="8.5" font-family="var(--font-mono)">LoopMs</text>
+                <text x="993" y="601" text-anchor="middle" fill="var(--text-muted)" font-size="8.2" font-family="var(--font-mono)">ActiveReq*</text>
+
+                <!-- Bottom transport note -->
+                <text x="993" y="758" text-anchor="middle" fill="var(--text-dim)" font-size="8.8">WebSocket</text>
+                <text x="993" y="771" text-anchor="middle" fill="var(--text-dim)" font-size="8.8">+ MsgPack</text>
+                <text x="993" y="790" text-anchor="middle" fill="var(--text-dim)" font-size="8.5" font-family="var(--font-mono)">Local Sim or</text>
+                <text x="993" y="802" text-anchor="middle" fill="var(--text-dim)" font-size="8.5" font-family="var(--font-mono)">Team Radio</text>
+              </g>
+
+              <!-- ============================================================ -->
+              <!-- RIGHT COLUMN: ROBOT CODE & STANDALONE DEBUG AGENT            -->
+              <!-- ============================================================ -->
+
+              <!-- Robot Code -->
+              <g class="arch-node" data-id="robot_code" data-flows="all telemetry structs recording debug">
+                <rect class="node-card" x="1082" y="66" width="240" height="190" rx="12" fill="var(--svg-box-fill)" stroke="var(--accent-robot)" stroke-width="1.6" />
+                <rect x="1082" y="66" width="240" height="30" rx="12" fill="var(--accent-robot-bg)" />
+                <rect x="1082" y="84" width="240" height="12" fill="var(--accent-robot-bg)" />
+                <text x="1096" y="86" fill="var(--accent-robot)" font-size="11.5" font-weight="700">FRC ROBOT CODE</text>
+                <text x="1096" y="113" fill="var(--text)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">robot.py + WPILib</text>
+                <rect x="1094" y="122" width="216" height="58" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="1104" y="138" fill="var(--accent-nt)" font-size="10" font-weight="700">NT4 Server (:5810)</text>
+                <text x="1104" y="153" fill="var(--text-muted)" font-size="9.5">Publishes telemetry, Pose2d</text>
+                <text x="1104" y="166" fill="var(--text-muted)" font-size="9.5">structs &amp; /.schema/struct:*</text>
+
+                <rect x="1094" y="187" width="216" height="58" rx="7" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="1104" y="203" fill="var(--text)" font-size="10" font-weight="700">20ms TimedRobot Loop</text>
+                <text x="1104" y="218" fill="var(--text-dim)" font-size="9.3" font-family="var(--font-mono)">robotInit → DebugAgent(self)</text>
+                <text x="1104" y="232" fill="var(--text-dim)" font-size="9.3" font-family="var(--font-mono)">robotPeriodic → debug.periodic()</text>
+              </g>
+
+              <!-- DebugAgent -->
+              <g class="arch-node" data-id="debug_agent" data-flows="all debug boundaries">
+                <rect class="node-card" x="1082" y="308" width="240" height="508" rx="12" fill="var(--svg-box-fill)" stroke="var(--accent-dbg)" stroke-width="1.8" />
+                <rect x="1082" y="308" width="240" height="32" rx="12" fill="var(--accent-dbg-bg)" />
+                <rect x="1082" y="328" width="240" height="12" fill="var(--accent-dbg-bg)" />
+                <text x="1096" y="329" fill="var(--accent-dbg)" font-size="11.5" font-weight="700">STANDALONE DEBUG AGENT</text>
+                <text x="1096" y="357" fill="var(--text)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">debug_agent.py</text>
+                <rect x="1202" y="344" width="108" height="17" rx="8.5" fill="rgba(244,63,94,0.14)" stroke="var(--accent-wall)" stroke-width="0.9" />
+                <text x="1256" y="355.5" text-anchor="middle" fill="var(--accent-wall)" font-size="8.6" font-weight="700" font-family="var(--font-mono)">NO nt_mcp_server</text>
+                <text x="1096" y="373" fill="var(--text-dim)" font-size="9.4">v1.0 • 940 LOC • stdlib + ntcore</text>
+
+                <!-- Ops Card -->
+                <rect x="1094" y="384" width="216" height="126" rx="8" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="1104" y="401" fill="var(--accent-dbg)" font-size="10.5" font-weight="700">4 Serviced Ops (1/periodic)</text>
+                <text x="1104" y="419" fill="var(--text-muted)" font-size="9.6"><tspan fill="var(--text)" font-family="var(--font-mono)">status</tspan>  liveness &amp; DS mode (exempt)</text>
+                <text x="1104" y="437" fill="var(--text-muted)" font-size="9.6"><tspan fill="var(--text)" font-family="var(--font-mono)">run</tspan>     eval/exec in persistent NS</text>
+                <text x="1104" y="451" fill="var(--text-dim)" font-size="9">         (robot, wpilib, commands2, 8KB clip)</text>
+                <text x="1104" y="469" fill="var(--text-muted)" font-size="9.6"><tspan fill="var(--text)" font-family="var(--font-mono)">inspect</tspan> live dotted-path repr/sig/doc</text>
+                <text x="1104" y="487" fill="var(--text-muted)" font-size="9.6"><tspan fill="var(--text)" font-family="var(--font-mono)">logs</tspan>    seq cursor (since/clear)</text>
+
+                <!-- Runtime Guard Card -->
+                <rect x="1094" y="520" width="216" height="96" rx="8" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="1104" y="537" fill="var(--accent-robot)" font-size="10.5" font-weight="700">Runtime Loop Guard</text>
+                <text x="1104" y="553" fill="var(--text-muted)" font-size="9.5">• Idempotent wrap on robotPeriodic</text>
+                <text x="1104" y="567" fill="var(--text-muted)" font-size="9.5">  &amp; {disabled,auto,teleop,test}*</text>
+                <text x="1104" y="582" fill="var(--text-muted)" font-size="9.5">• Services periodic() if loop raises</text>
+                <text x="1104" y="597" fill="var(--text-muted)" font-size="9.5">• swallow=False records &amp; re-raises</text>
+
+                <!-- Log Ring Card -->
+                <rect x="1094" y="626" width="216" height="78" rx="8" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="1104" y="643" fill="var(--accent-rec)" font-size="10.5" font-weight="700">Coalescing Log Ring</text>
+                <text x="1104" y="659" fill="var(--text-muted)" font-size="9.5">• 200 records × 2 KB max text</text>
+                <text x="1104" y="674" fill="var(--text-muted)" font-size="9.5">• SHA-256 traceback dedup (count++)</text>
+                <text x="1104" y="689" fill="var(--text-muted)" font-size="9.5">• Monotonic next_seq survives clear</text>
+
+                <!-- Safety & Auth Card -->
+                <rect x="1094" y="714" width="216" height="86" rx="8" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+                <text x="1104" y="731" fill="var(--accent-nt)" font-size="10.5" font-weight="700">Safety &amp; Transport State</text>
+                <text x="1104" y="747" fill="var(--text-muted)" font-size="9.5">• enabled=False → complete no-op</text>
+                <text x="1104" y="762" fill="var(--text-muted)" font-size="9.5">• hmac.compare_digest token auth</text>
+                <text x="1104" y="777" fill="var(--text-muted)" font-size="9.5">• 32-ID dedup ring + _busy guard</text>
+                <text x="1104" y="791" fill="var(--text-muted)" font-size="9.5">• Beat, LoopMs &amp; ActiveRequest</text>
+              </g>
+            </svg>
+          </div>
+
+          <div class="legend-bar">
+            <span class="legend-item"><span class="legend-swatch" style="background: var(--accent-mcp)"></span>MCP Interface</span>
+            <span class="legend-item"><span class="legend-swatch" style="background: var(--accent-rec)"></span>Recording / Offline Storage</span>
+            <span class="legend-item"><span class="legend-swatch" style="background: var(--accent-dbg)"></span>Robot Debug Channel</span>
+            <span class="legend-item"><span class="legend-swatch" style="background: var(--accent-nt)"></span>NT4 Client &amp; Wire</span>
+            <span class="legend-item"><span class="legend-swatch" style="background: var(--accent-pure)"></span>Pure Helpers / Structs</span>
+            <span class="legend-item"><span class="legend-swatch" style="background: var(--accent-robot)"></span>Robot Runtime</span>
+            <span class="legend-item"><span class="legend-swatch" style="background: transparent; border: 1.5px dashed var(--accent-wall)"></span>Strict Import Boundary</span>
+          </div>
+        </div>
+
+        <!-- Side Inspector Panel -->
+        <aside class="inspector" id="inspectorPanel" aria-live="polite">
+          <!-- Populated by JS -->
+        </aside>
+      </div>
+    </section>
+
+    <!-- VIEW 2: DATA FLOWS & PROTOCOLS -->
+    <section id="view-flows" class="view-section">
+      <div class="flow-grid">
+
+        <!-- Flow 1: Live Telemetry & Struct Decoding -->
+        <div class="flow-card">
+          <div class="flow-card-header">
+            <h3>1. Live Telemetry Read &amp; WPILib Struct Decoding Pipeline</h3>
+            <span>Atomic per-topic NT Value snapshot • Sequential across batch • Live /.schema/struct:* lookup</span>
+          </div>
+          <div class="flow-svg-wrap">
+            <svg viewBox="0 0 1200 265" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <marker id="f-arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-mcp)" />
+                </marker>
+                <marker id="f-arr-pure" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-pure)" />
+                </marker>
+                <marker id="f-arr-nt" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-nt)" />
+                </marker>
+              </defs>
+
+              <!-- Step 1 -->
+              <rect x="16" y="28" width="184" height="122" rx="10" fill="var(--svg-box-fill)" stroke="var(--accent-mcp)" stroke-width="1.6" />
+              <text x="28" y="50" fill="var(--accent-mcp)" font-size="11" font-weight="700">1. MCP Tool Call</text>
+              <text x="28" y="70" fill="var(--text)" font-size="11" font-family="var(--font-mono)">nt_read_topics()</text>
+              <text x="28" y="88" fill="var(--text-muted)" font-size="10">topics=[...]</text>
+              <text x="28" y="103" fill="var(--text-muted)" font-size="10">include_metadata=True</text>
+              <text x="28" y="124" fill="var(--text-dim)" font-size="9.5">Checks is_connected()</text>
+              <text x="28" y="138" fill="var(--text-dim)" font-size="9.5">first; fails fast if down</text>
+
+              <line x1="200" y1="88" x2="238" y2="88" stroke="var(--accent-mcp)" stroke-width="2" marker-end="url(#f-arr-blue)" />
+
+              <!-- Step 2 -->
+              <rect x="242" y="28" width="212" height="122" rx="10" fill="var(--svg-box-fill)" stroke="var(--accent-nt)" stroke-width="1.6" />
+              <text x="254" y="50" fill="var(--accent-nt)" font-size="11" font-weight="700">2. Atomic NT Snapshot</text>
+              <text x="254" y="70" fill="var(--text)" font-size="10.8" font-family="var(--font-mono)">NTManager._get_value()</text>
+              <text x="254" y="89" fill="var(--text-muted)" font-size="10">• Caches GenericSubscriber</text>
+              <text x="254" y="104" fill="var(--text-muted)" font-size="10">• Polls ≤1.0s on cold read</text>
+              <text x="254" y="119" fill="var(--text-muted)" font-size="10">• Reads one ntcore.Value</text>
+              <text x="254" y="136" fill="var(--text-dim)" font-size="9.5">Extracts type, valid, time_us</text>
+
+              <line x1="454" y1="88" x2="492" y2="88" stroke="var(--accent-nt)" stroke-width="2" marker-end="url(#f-arr-nt)" />
+
+              <!-- Step 3 -->
+              <rect x="496" y="28" width="214" height="122" rx="10" fill="var(--svg-box-fill)" stroke="var(--accent-pure)" stroke-width="1.6" />
+              <text x="508" y="50" fill="var(--accent-pure)" font-size="11" font-weight="700">3. Value Normalization</text>
+              <text x="508" y="70" fill="var(--text)" font-size="10.8" font-family="var(--font-mono)">_normalize(topic, val)</text>
+              <text x="508" y="90" fill="var(--text-muted)" font-size="10">Scalar / Array / numpy?</text>
+              <text x="508" y="105" fill="var(--text-dim)" font-size="9.8">→ nt_types.to_jsonable()</text>
+              <text x="508" y="124" fill="var(--text-muted)" font-size="10">bytes / bytearray / mv?</text>
+              <text x="508" y="139" fill="var(--accent-pure)" font-size="9.8">→ nt_structs.decode()</text>
+
+              <line x1="710" y1="88" x2="748" y2="88" stroke="var(--accent-pure)" stroke-width="2" marker-end="url(#f-arr-pure)" />
+
+              <!-- Step 4 -->
+              <rect x="752" y="28" width="212" height="122" rx="10" fill="var(--svg-box-fill)" stroke="var(--accent-pure)" stroke-width="1.6" />
+              <text x="764" y="50" fill="var(--accent-pure)" font-size="11" font-weight="700">4. WPILib Struct Decode</text>
+              <text x="764" y="70" fill="var(--text)" font-size="10.5" font-family="var(--font-mono)">/.schema/struct:&lt;Name&gt;</text>
+              <text x="764" y="89" fill="var(--text-muted)" font-size="10">• Resolves nested schemas</text>
+              <text x="764" y="104" fill="var(--text-muted)" font-size="10">• Unpacks LE + bitfields</text>
+              <text x="764" y="119" fill="var(--text-muted)" font-size="10">• Struct arrays struct:T[]</text>
+              <text x="764" y="136" fill="var(--text-dim)" font-size="9.5">Fail → {type_str, byte_length, reason}</text>
+
+              <line x1="964" y1="88" x2="1002" y2="88" stroke="var(--accent-mcp)" stroke-width="2" marker-end="url(#f-arr-blue)" />
+
+              <!-- Step 5 -->
+              <rect x="1006" y="28" width="178" height="122" rx="10" fill="var(--svg-box-fill)" stroke="var(--accent-mcp)" stroke-width="1.6" />
+              <text x="1018" y="50" fill="var(--accent-mcp)" font-size="11" font-weight="700">5. JSON Response</text>
+              <text x="1018" y="70" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">connected: true</text>
+              <text x="1018" y="86" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">values: {t: obj}</text>
+              <text x="1018" y="102" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">metadata: {</text>
+              <text x="1026" y="116" fill="var(--text-dim)" font-size="9.4" font-family="var(--font-mono)">type, valid,</text>
+              <text x="1026" y="129" fill="var(--text-dim)" font-size="9.4" font-family="var(--font-mono)">local_time_us,</text>
+              <text x="1026" y="142" fill="var(--text-dim)" font-size="9.4" font-family="var(--font-mono)">server_time_us }</text>
+
+              <!-- Bottom footnote box -->
+              <rect x="16" y="176" width="1168" height="72" rx="9" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+              <text x="30" y="198" fill="var(--accent-nt)" font-size="11" font-weight="700">Timestamp &amp; Metadata Invariants:</text>
+              <text x="30" y="217" fill="var(--text-muted)" font-size="10.5">• <tspan font-family="var(--font-mono)" fill="var(--text)">local_time_us</tspan> &amp; <tspan font-family="var(--font-mono)" fill="var(--text)">server_time_us</tspan> are integer NT clock microseconds (not wall-clock or robot FPGA time). Nonpositive values and pyntcore's local placeholder <tspan font-family="var(--font-mono)" fill="var(--text)">1</tspan> become <tspan font-family="var(--font-mono)" fill="var(--text)">null</tspan>.</text>
+              <text x="30" y="235" fill="var(--text-muted)" font-size="10.5">• Decoded structs retain NT storage <tspan font-family="var(--font-mono)" fill="var(--text)">type: "raw"</tspan>. Schema subscription <tspan font-family="var(--font-mono)" fill="var(--text)">/.schema/struct:</tspan> runs alongside the <tspan font-family="var(--font-mono)" fill="var(--text)">topicsOnly</tspan> store so late schemas decode subsequent reads automatically.</text>
+            </svg>
+          </div>
+        </div>
+
+        <!-- Flow 2: Recording & Offline Query Pipeline -->
+        <div class="flow-card">
+          <div class="flow-card-header">
+            <h3>2. Nonblocking Recording &amp; Offline Query Pipeline</h3>
+            <span>Two-phase workflow: live background capture → closed NDJSON + .meta.json → bounded offline queries</span>
+          </div>
+          <div class="flow-svg-wrap">
+            <svg viewBox="0 0 1200 320" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <marker id="f-arr-rec" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-rec)" />
+                </marker>
+                <marker id="f-arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-nt)" />
+                </marker>
+              </defs>
+
+              <!-- Lane 1 Label: Live Capture -->
+              <rect x="16" y="16" width="1168" height="134" rx="11" fill="var(--svg-frame-fill)" stroke="var(--accent-rec)" stroke-width="1.2" />
+              <text x="30" y="37" fill="var(--accent-rec)" font-size="11" font-weight="700" letter-spacing="0.04em">PHASE A — LIVE NONBLOCKING CAPTURE (REQUIRES NT4 CONNECTION)</text>
+
+              <rect x="30" y="50" width="175" height="84" rx="8" fill="var(--svg-box-fill)" stroke="var(--border-strong)" />
+              <text x="42" y="70" fill="var(--text)" font-size="10.8" font-weight="700" font-family="var(--font-mono)">nt_start_recording</text>
+              <text x="42" y="88" fill="var(--text-muted)" font-size="9.6">Creates asyncio.Task</text>
+              <text x="42" y="102" fill="var(--text-muted)" font-size="9.6">Returns recording_id</text>
+              <text x="42" y="116" fill="var(--text-dim)" font-size="9.3">immediately (nonblocking)</text>
+
+              <line x1="205" y1="92" x2="236" y2="92" stroke="var(--accent-rec)" stroke-width="1.8" marker-end="url(#f-arr-rec)" />
+
+              <rect x="240" y="50" width="206" height="84" rx="8" fill="var(--svg-box-fill)" stroke="var(--border-strong)" />
+              <text x="252" y="70" fill="var(--accent-nt)" font-size="10.8" font-weight="700" font-family="var(--font-mono)">subscribe_events()</text>
+              <text x="252" y="88" fill="var(--text-muted)" font-size="9.6">MultiSubscriber + Poller</text>
+              <text x="252" y="102" fill="var(--text-muted)" font-size="9.6">kValueAll | kImmediate</text>
+              <text x="252" y="116" fill="var(--text-dim)" font-size="9.3">Tags initial retained snapshots</text>
+
+              <line x1="446" y1="92" x2="477" y2="92" stroke="var(--accent-rec)" stroke-width="1.8" marker-end="url(#f-arr-rec)" />
+
+              <rect x="481" y="50" width="214" height="84" rx="8" fill="var(--svg-box-fill)" stroke="var(--border-strong)" />
+              <text x="493" y="70" fill="var(--accent-rec)" font-size="10.8" font-weight="700">Recorder._write_filtered()</text>
+              <text x="493" y="88" fill="var(--text-muted)" font-size="9.6">StreamDecimator (interval/Δ)</text>
+              <text x="493" y="102" fill="var(--text-muted)" font-size="9.6">Checks max_bytes / max_rows</text>
+              <text x="493" y="116" fill="var(--text-dim)" font-size="9.3">Flushes UTF-8 line per event</text>
+
+              <line x1="695" y1="92" x2="726" y2="92" stroke="var(--accent-rec)" stroke-width="1.8" marker-end="url(#f-arr-rec)" />
+
+              <rect x="730" y="50" width="204" height="84" rx="8" fill="var(--svg-box-fill)" stroke="var(--accent-rec)" stroke-width="1.4" />
+              <text x="742" y="70" fill="var(--accent-rec)" font-size="10.8" font-weight="700">Disk Artifacts</text>
+              <text x="742" y="88" fill="var(--text-muted)" font-size="9.6" font-family="var(--font-mono)">*.ndjson</text>
+              <text x="742" y="102" fill="var(--text-muted)" font-size="9.6" font-family="var(--font-mono)">*.meta.json</text>
+              <text x="742" y="116" fill="var(--text-dim)" font-size="9.3">Sidecar written on finally</text>
+
+              <line x1="934" y1="92" x2="965" y2="92" stroke="var(--accent-nt)" stroke-width="1.8" marker-end="url(#f-arr-warn)" />
+
+              <rect x="969" y="50" width="200" height="84" rx="8" fill="var(--svg-box-fill)" stroke="var(--accent-nt)" stroke-width="1.4" />
+              <text x="981" y="70" fill="var(--accent-nt)" font-size="10.8" font-weight="700">Stop / Auto-Reap</text>
+              <text x="981" y="88" fill="var(--text-muted)" font-size="9.5">nt_stop_recording → receipt</text>
+              <text x="981" y="102" fill="var(--text-muted)" font-size="9.5">Early cap → _reap_recording</text>
+              <text x="981" y="116" fill="var(--text-dim)" font-size="9.2">Queues _RecordingWarnings</text>
+
+              <!-- Lane 2 Label: Offline Analysis -->
+              <rect x="16" y="168" width="1168" height="136" rx="11" fill="var(--svg-frame-fill)" stroke="var(--accent-pure)" stroke-width="1.2" />
+              <text x="30" y="189" fill="var(--accent-pure)" font-size="11" font-weight="700" letter-spacing="0.04em">PHASE B — OFFLINE ANALYSIS (NO NT4 CONNECTION REQUIRED)</text>
+
+              <rect x="30" y="202" width="194" height="86" rx="8" fill="var(--svg-box-fill)" stroke="var(--border-strong)" />
+              <text x="42" y="222" fill="var(--text)" font-size="10.8" font-weight="700" font-family="var(--font-mono)">nt_query_recording</text>
+              <text x="42" y="239" fill="var(--text-muted)" font-size="9.6">• Validates TopicSelector</text>
+              <text x="42" y="253" fill="var(--text-muted)" font-size="9.6">• Refuses bare "/" alone</text>
+              <text x="42" y="267" fill="var(--text-dim)" font-size="9.3">• _closed_recording_id guard</text>
+
+              <line x1="224" y1="245" x2="256" y2="245" stroke="var(--accent-pure)" stroke-width="1.8" marker-end="url(#f-arr-pure)" />
+
+              <rect x="260" y="202" width="212" height="86" rx="8" fill="var(--svg-box-fill)" stroke="var(--border-strong)" />
+              <text x="272" y="222" fill="var(--accent-rec)" font-size="10.8" font-weight="700" font-family="var(--font-mono)">describe_window()</text>
+              <text x="272" y="239" fill="var(--text-muted)" font-size="9.6">• time_basis: capture | event</text>
+              <text x="272" y="253" fill="var(--text-muted)" font-size="9.6">• Parses ISO-8601 / +12.5s</text>
+              <text x="272" y="267" fill="var(--text-dim)" font-size="9.3">• Resolves last_seconds</text>
+
+              <line x1="472" y1="245" x2="504" y2="245" stroke="var(--accent-pure)" stroke-width="1.8" marker-end="url(#f-arr-pure)" />
+
+              <rect x="508" y="202" width="212" height="86" rx="8" fill="var(--svg-box-fill)" stroke="var(--border-strong)" />
+              <text x="520" y="222" fill="var(--accent-rec)" font-size="10.8" font-weight="700">Reader Mode Dispatch</text>
+              <text x="520" y="239" fill="var(--text-muted)" font-size="9.6"><tspan font-family="var(--font-mono)" fill="var(--text)">samples/summary</tspan> → subscribe_offline</text>
+              <text x="520" y="254" fill="var(--text-muted)" font-size="9.6"><tspan font-family="var(--font-mono)" fill="var(--text)">windows</tspan> → get_windows(gap)</text>
+              <text x="520" y="269" fill="var(--text-dim)" font-size="9.3">Tracks total_rows before clip</text>
+
+              <line x1="720" y1="245" x2="752" y2="245" stroke="var(--accent-pure)" stroke-width="1.8" marker-end="url(#f-arr-pure)" />
+
+              <rect x="756" y="202" width="206" height="86" rx="8" fill="var(--svg-box-fill)" stroke="var(--accent-pure)" stroke-width="1.4" />
+              <text x="768" y="222" fill="var(--accent-pure)" font-size="10.8" font-weight="700">_bounded_events()</text>
+              <text x="768" y="239" fill="var(--text-muted)" font-size="9.6">• Round-robin ≤ max_rows</text>
+              <text x="768" y="253" fill="var(--text-muted)" font-size="9.6">• Optional summarize() stats</text>
+              <text x="768" y="267" fill="var(--text-dim)" font-size="9.3">• enforce_max_chars ≤ 60 KB</text>
+
+              <line x1="962" y1="245" x2="994" y2="245" stroke="var(--accent-mcp)" stroke-width="1.8" marker-end="url(#f-arr-blue)" />
+
+              <rect x="998" y="202" width="171" height="86" rx="8" fill="var(--svg-box-fill)" stroke="var(--accent-mcp)" stroke-width="1.4" />
+              <text x="1010" y="222" fill="var(--accent-mcp)" font-size="10.8" font-weight="700">Bounded Output</text>
+              <text x="1010" y="239" fill="var(--text-muted)" font-size="9.5" font-family="var(--font-mono)">recording_id, window,</text>
+              <text x="1010" y="253" fill="var(--text-muted)" font-size="9.5" font-family="var(--font-mono)">topics, rows,</text>
+              <text x="1010" y="267" fill="var(--text-muted)" font-size="9.5" font-family="var(--font-mono)">total_rows, truncated</text>
+            </svg>
+          </div>
+        </div>
+
+        <!-- Flow 3: Robot Debug Protocol & Timeout Diagnosis -->
+        <div class="flow-card">
+          <div class="flow-card-header">
+            <h3>3. Robot Debug Channel Protocol &amp; Timeout Diagnosis</h3>
+            <span>Single-flight lock over /Debug/Req ↔ /Debug/Resp • Beat + ActiveRequest evidence tree</span>
+          </div>
+          <div class="flow-svg-wrap">
+            <svg viewBox="0 0 1200 330" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <marker id="f-arr-dbg" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-dbg)" />
+                </marker>
+                <marker id="f-arr-rob" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent-robot)" />
+                </marker>
+              </defs>
+
+              <!-- Left Half: Happy Path Sequence -->
+              <rect x="16" y="16" width="640" height="298" rx="11" fill="var(--svg-frame-fill)" stroke="var(--accent-dbg)" stroke-width="1.2" />
+              <text x="32" y="38" fill="var(--accent-dbg)" font-size="11" font-weight="700" letter-spacing="0.04em">REQUEST / RESPONSE SEQUENCE</text>
+
+              <!-- Lifelines -->
+              <rect x="38" y="52" width="136" height="32" rx="7" fill="var(--svg-box-fill)" stroke="var(--accent-dbg)" />
+              <text x="106" y="72" text-anchor="middle" fill="var(--text)" font-size="11" font-weight="700" font-family="var(--font-mono)">DebugClient</text>
+              <line x1="106" y1="84" x2="106" y2="296" stroke="var(--border-strong)" stroke-dasharray="4 3" />
+
+              <rect x="272" y="52" width="128" height="32" rx="7" fill="var(--svg-box-fill)" stroke="var(--accent-nt)" />
+              <text x="336" y="72" text-anchor="middle" fill="var(--accent-nt)" font-size="11" font-weight="700" font-family="var(--font-mono)">NT4 /Debug/*</text>
+              <line x1="336" y1="84" x2="336" y2="296" stroke="var(--border-strong)" stroke-dasharray="4 3" />
+
+              <rect x="498" y="52" width="136" height="32" rx="7" fill="var(--svg-box-fill)" stroke="var(--accent-robot)" />
+              <text x="566" y="72" text-anchor="middle" fill="var(--accent-robot)" font-size="11" font-weight="700" font-family="var(--font-mono)">DebugAgent</text>
+              <line x1="566" y1="84" x2="566" y2="296" stroke="var(--border-strong)" stroke-dasharray="4 3" />
+
+              <!-- Step arrows -->
+              <text x="116" y="104" fill="var(--text-dim)" font-size="9.4">1. Acquire per-loop Lock; check ≤640KB</text>
+              <line x1="106" y1="120" x2="332" y2="120" stroke="var(--accent-nt)" stroke-width="1.6" marker-end="url(#f-arr-nt)" />
+              <text x="219" y="115" text-anchor="middle" fill="var(--accent-nt)" font-size="9.5" font-family="var(--font-mono)">2. Snapshot Beat &amp; Resp.time</text>
+
+              <line x1="106" y1="150" x2="332" y2="150" stroke="var(--accent-dbg)" stroke-width="2" marker-end="url(#f-arr-dbg)" />
+              <text x="219" y="144" text-anchor="middle" fill="var(--accent-dbg)" font-size="9.5" font-weight="700" font-family="var(--font-mono)">3. Write /Debug/Req {id,op,args,token}</text>
+
+              <line x1="340" y1="176" x2="562" y2="176" stroke="var(--accent-dbg)" stroke-width="1.8" marker-end="url(#f-arr-dbg)" />
+              <text x="451" y="170" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">4. periodic() polls Req (1/loop)</text>
+
+              <line x1="566" y1="204" x2="340" y2="204" stroke="var(--accent-robot)" stroke-width="1.6" stroke-dasharray="3 2" marker-end="url(#f-arr-rob)" />
+              <text x="451" y="198" text-anchor="middle" fill="var(--accent-robot)" font-size="9.3" font-family="var(--font-mono)">5. ActiveRequest = id</text>
+
+              <rect x="498" y="213" width="136" height="28" rx="5" fill="var(--svg-sub-fill)" stroke="var(--border)" />
+              <text x="566" y="230" text-anchor="middle" fill="var(--text-muted)" font-size="9.2">Auth + Dedupe + Run Op</text>
+
+              <line x1="566" y1="258" x2="340" y2="258" stroke="var(--accent-rec)" stroke-width="2" marker-end="url(#f-arr-rec)" />
+              <text x="451" y="252" text-anchor="middle" fill="var(--accent-rec)" font-size="9.3" font-weight="700" font-family="var(--font-mono)">6. Resp={id,state}, Active="", Beat++</text>
+
+              <line x1="332" y1="284" x2="110" y2="284" stroke="var(--accent-rec)" stroke-width="2" marker-end="url(#f-arr-rec)" />
+              <text x="219" y="278" text-anchor="middle" fill="var(--accent-rec)" font-size="9.5" font-family="var(--font-mono)">7. wait_for_value matches id → trim ≤60KB</text>
+
+              <!-- Right Half: Timeout Diagnosis Decision Tree -->
+              <rect x="676" y="16" width="508" height="298" rx="11" fill="var(--svg-frame-fill)" stroke="var(--accent-robot)" stroke-width="1.2" />
+              <text x="692" y="38" fill="var(--accent-robot)" font-size="11" font-weight="700" letter-spacing="0.04em">TIMEOUT DIAGNOSIS ORDER (_diagnose)</text>
+
+              <rect x="692" y="52" width="476" height="36" rx="7" fill="var(--svg-box-fill)" stroke="var(--border)" />
+              <text x="704" y="74" fill="var(--text-muted)" font-size="10.2"><tspan fill="var(--accent-robot)" font-weight="700">1.</tspan> Retained <tspan font-family="var(--font-mono)" fill="var(--text)">Resp</tspan> is non-JSON object → <tspan font-family="var(--font-mono)" fill="var(--accent-robot)" font-weight="700">invalid_response</tspan></text>
+
+              <rect x="692" y="96" width="476" height="36" rx="7" fill="var(--svg-box-fill)" stroke="var(--border)" />
+              <text x="704" y="118" fill="var(--text-muted)" font-size="10.2"><tspan fill="var(--accent-nt)" font-weight="700">2.</tspan> Late <tspan font-family="var(--font-mono)" fill="var(--text)">Resp</tspan> matching <tspan font-family="var(--font-mono)" fill="var(--text)">id</tspan> arrived → <tspan font-family="var(--font-mono)" fill="var(--accent-rec)" font-weight="700">return reply (ok)</tspan></text>
+
+              <rect x="692" y="140" width="476" height="36" rx="7" fill="var(--svg-box-fill)" stroke="var(--border)" />
+              <text x="704" y="162" fill="var(--text-muted)" font-size="10.2"><tspan fill="var(--accent-dbg)" font-weight="700">3.</tspan> <tspan font-family="var(--font-mono)" fill="var(--text)">ActiveRequest == id</tspan> → <tspan font-family="var(--font-mono)" fill="var(--accent-dbg)" font-weight="700">still_running</tspan> (request_started=true)</text>
+
+              <rect x="692" y="184" width="476" height="36" rx="7" fill="var(--svg-box-fill)" stroke="var(--border)" />
+              <text x="704" y="206" fill="var(--text-muted)" font-size="10.2"><tspan fill="var(--accent-robot)" font-weight="700">4.</tspan> <tspan font-family="var(--font-mono)" fill="var(--text)">Beat</tspan> is absent (<tspan font-family="var(--font-mono)">None</tspan>) → <tspan font-family="var(--font-mono)" fill="var(--accent-robot)" font-weight="700">agent_not_installed</tspan></text>
+
+              <rect x="692" y="228" width="476" height="36" rx="7" fill="var(--svg-box-fill)" stroke="var(--border)" />
+              <text x="704" y="250" fill="var(--text-muted)" font-size="10.2"><tspan fill="var(--accent-mcp)" font-weight="700">5.</tspan> <tspan font-family="var(--font-mono)" fill="var(--text)">status</tspan> op → <tspan font-family="var(--font-mono)" fill="var(--accent-nt)" font-weight="700">timeout</tspan>  |  <tspan font-family="var(--font-mono)" fill="var(--text)">Beat</tspan> advanced → <tspan font-family="var(--font-mono)" fill="var(--accent-dbg)" font-weight="700">still_running</tspan></text>
+
+              <rect x="692" y="272" width="476" height="32" rx="7" fill="rgba(244,63,94,0.10)" stroke="var(--accent-wall)" stroke-width="1" />
+              <text x="704" y="292" fill="var(--text)" font-size="10.1"><tspan fill="var(--accent-wall)" font-weight="700">6.</tspan> <tspan font-family="var(--font-mono)">Beat</tspan> unchanged → <tspan font-family="var(--font-mono)" fill="var(--accent-wall)" font-weight="700">loop_stalled</tspan> (inconclusive; check Resp before retry)</text>
+            </svg>
+          </div>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- VIEW 3: TOOLS, BOUNDARIES & LIMITS -->
+    <section id="view-reference" class="view-section">
+      <div class="ref-grid">
+        <!-- 17 Tools Catalog -->
+        <div class="panel-card">
+          <h3>
+            <span>Complete MCP Tool Surface (17 Tools)</span>
+            <div class="tool-filters" id="toolFilters">
+              <button class="filter-pill active" data-cat="all">All (17)</button>
+              <button class="filter-pill" data-cat="connection">Connection (3)</button>
+              <button class="filter-pill" data-cat="live">Live I/O (5)</button>
+              <button class="filter-pill" data-cat="recording">Recording (2)</button>
+              <button class="filter-pill" data-cat="offline">Offline (3)</button>
+              <button class="filter-pill" data-cat="debug">Debug (4)</button>
+            </div>
+          </h3>
+          <div style="overflow-x: auto;">
+            <table class="tools-table">
+              <thead>
+                <tr>
+                  <th>Tool</th>
+                  <th>Category</th>
+                  <th>Mode</th>
+                  <th>Delegates To</th>
+                  <th>Key Contract &amp; Behavior</th>
+                </tr>
+              </thead>
+              <tbody id="toolsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Import Boundaries & Hard Limits -->
+        <div class="two-col">
+          <div class="panel-card">
+            <h3>Strict Layer &amp; Import Boundaries</h3>
+            <div style="display: flex; flex-direction: column; gap: 10px;">
+              <div class="boundary-card">
+                <h4>nt_mcp_server/__init__.py — NO ntcore imports</h4>
+                <p>Owns FastMCP tool definitions, Pydantic input contracts, middleware, and response-size budgets. Delegates all NT4 state to <code>NTManager</code> and debug transport to <code>DebugClient</code>.</p>
+              </div>
+              <div class="boundary-card">
+                <h4>nt_manager.py &amp; nt_debug.py — NO FastMCP imports</h4>
+                <p>Pure Python client libraries reusable outside MCP. <code>NTManager</code> is the sole server-side caller of <code>pyntcore</code>; <code>DebugClient</code> operates exclusively through <code>NTManager</code>.</p>
+              </div>
+              <div class="boundary-card">
+                <h4>nt_types.py &amp; nt_structs.py — ZERO connection state</h4>
+                <p>Pure functions for selector matching, JSON/numpy normalization, WPILib packed struct decoding, timing statistics, and 60 KB envelope enforcement.</p>
+              </div>
+              <div class="boundary-card">
+                <h4>debug_agent.py — NO nt_mcp_server imports</h4>
+                <p>Single standalone file copied into a robot project beside <code>robot.py</code>. Imports only stdlib + <code>ntcore</code> (lazy <code>wpilib</code>/<code>commands2</code>). <code>enabled=False</code> disables everything for competition.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <h3>Budgets, Caps &amp; Protocol Constants</h3>
+            <div class="limits-grid">
+              <div class="limit-item">
+                <div class="val">60,000 chars</div>
+                <div class="name">Response Ceiling</div>
+                <div class="desc"><code>_MAX_RESPONSE_CHARS = 59,744</code> (reserves 256 chars for a one-time recording warning).</div>
+              </div>
+              <div class="limit-item">
+                <div class="val">5,000 rows</div>
+                <div class="name">Query Row Budget</div>
+                <div class="desc">Default &amp; max <code>max_rows</code> for <code>nt_query_recording</code>; clipped fairly via round-robin.</div>
+              </div>
+              <div class="limit-item">
+                <div class="val">100 MiB</div>
+                <div class="name">Default Recording Cap</div>
+                <div class="desc"><code>DEFAULT_MAX_BYTES</code> in <code>nt_recorder.py</code>. Complete UTF-8 NDJSON lines only.</div>
+              </div>
+              <div class="limit-item">
+                <div class="val">640 KB</div>
+                <div class="name">Debug Request Cap</div>
+                <div class="desc"><code>MAX_REQUEST_BYTES</code> on encoded UTF-8 JSON; oversizes fail with <code>request_too_large</code>.</div>
+              </div>
+              <div class="limit-item">
+                <div class="val">8 KB / field</div>
+                <div class="name">Debug Run Clip</div>
+                <div class="desc">Robot-side <code>OUTPUT_LIMIT</code> for <code>result_repr</code>, <code>stdout</code>, <code>stderr</code> &amp; tracebacks.</div>
+              </div>
+              <div class="limit-item">
+                <div class="val">200 × 2 KB</div>
+                <div class="name">Robot Log Ring</div>
+                <div class="desc"><code>LOG_LIMIT</code> / <code>LOG_TEXT_LIMIT</code> with SHA-256 traceback coalescing and monotonic <code>seq</code>.</div>
+              </div>
+              <div class="limit-item">
+                <div class="val">32 IDs / 20 Receipts</div>
+                <div class="name">Bounded Caches</div>
+                <div class="desc">Agent dedupes last 32 request IDs; server caches up to 20 reaped recording receipts.</div>
+              </div>
+              <div class="limit-item">
+                <div class="val">127.0.0.1:5810</div>
+                <div class="name">Default NT4 Target</div>
+                <div class="desc">Targets local RobotPy sim by default; supports <code>team_number</code> or explicit IP/port.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    // =========================================================================
+    // NODE INSPECTOR DATA (grounded directly in codebase)
+    // =========================================================================
+    const NODES = {
+      init: {
+        badge: "Layer 1 • MCP Interface",
+        color: "var(--accent-mcp)",
+        bg: "var(--accent-mcp-bg)",
+        title: "FastMCP Server & Tool Registry",
+        path: "nt_mcp_server/__init__.py",
+        loc: "1,572 LOC",
+        summary: "Thin MCP facade exposing all 17 tools over stdio with Pydantic field constraints, active recording task orchestration, auto-stop warning middleware, and response-size guards.",
+        responsibilities: [
+          "Instantiates <code>mcp = FastMCP('NetworkTables')</code> and module-level singleton <code>manager = NTManager()</code>.",
+          "<code>_RecordingWarnings</code> FastMCP middleware appends one-time auto-stop warnings to the next tool reply.",
+          "Tracks background <code>asyncio.Task</code> recorders, reaps completed ones into a 20-entry receipt cache, and blocks offline reads of active files via <code>_closed_recording_id()</code>.",
+          "Enforces the 60,000-character ceiling across queries (<code>_bounded_events</code>) and debug responses (<code>_bound_run_response</code>, <code>_trim_debug_response</code>)."
+        ],
+        rule: "Imports NO ntcore. Every live tool response includes a top-level connected flag."
+      },
+      recorder: {
+        badge: "Layer 2 • Recording & Offline",
+        color: "var(--accent-rec)",
+        bg: "var(--accent-rec-bg)",
+        title: "Recorder & Offline NDJSON Readers",
+        path: "nt_mcp_server/nt_recorder.py",
+        loc: "765 LOC",
+        summary: "Handles nonblocking NDJSON event capture with sibling .meta.json sidecars, plus synchronous offline inspection and query engines that require no live NT connection.",
+        responsibilities: [
+          "<code>Recorder</code> streams <code>manager.subscribe_events()</code> through <code>StreamDecimator</code>, flushing UTF-8 lines up to <code>max_bytes</code> (100 MiB default) or <code>max_capture_rows</code>.",
+          "Writes schema v1 <code>.meta.json</code> sidecar separating wall-clock <code>capture_duration_seconds</code> from NT <code>event_span_seconds</code>.",
+          "<code>describe_window()</code> resolves <code>time_basis='capture'|'event'</code>, ISO-8601, <code>+seconds</code>, and <code>last_seconds</code> in one scan.",
+          "<code>get_recording_info(include_activity=True)</code>, <code>subscribe_offline()</code>, and <code>get_windows()</code> (activity intervals split by <code>window_gap_seconds</code>)."
+        ],
+        rule: "Never run offline readers on a file currently being written by an active Recorder."
+      },
+      debug_client: {
+        badge: "Layer 2 • Debug Protocol Client",
+        color: "var(--accent-dbg)",
+        bg: "var(--accent-dbg-bg)",
+        title: "DebugClient & Timeout Diagnosis",
+        path: "nt_mcp_server/nt_debug.py",
+        loc: "470 LOC",
+        summary: "Client half of the robot debug protocol. Serializes JSON requests over /Debug/Req, correlates replies on /Debug/Resp, and diagnoses timeouts using Beat and ActiveRequest.",
+        responsibilities: [
+          "Serializes in-process requests with a per-event-loop <code>asyncio.Lock</code> (<code>_REQUEST_LOCKS</code>) and generates process-unique IDs (<code>&lt;session&gt;-&lt;counter&gt;</code>).",
+          "Rejects serialized payloads over <code>MAX_REQUEST_BYTES</code> (640 KB) with <code>request_too_large</code> and attaches <code>NT_DEBUG_TOKEN</code>.",
+          "Waits via <code>manager.wait_for_value('/Debug/Resp', after_time_us=...)</code> matching the exact request ID.",
+          "<code>_diagnose()</code> distinguishes <code>agent_not_installed</code>, <code>still_running</code> (<code>request_started</code> or advancing <code>Beat</code>), <code>loop_stalled</code> (inconclusive), <code>timeout</code>, and <code>invalid_response</code>."
+        ],
+        rule: "Imports NTManager only — zero FastMCP imports."
+      },
+      manager: {
+        badge: "Layer 3 • Pure NT4 Client",
+        color: "var(--accent-nt)",
+        bg: "var(--accent-nt-bg)",
+        title: "NTManager & StreamDecimator",
+        path: "nt_mcp_server/nt_manager.py",
+        loc: "632 LOC",
+        summary: "Sole server-side boundary with pyntcore. Owns the lazy NetworkTableInstance lifecycle, topic discovery, cached value subscriptions, metadata snapshots, writes, and live event streams.",
+        responsibilities: [
+          "Enforces unambiguous targeting (<code>team_number</code> XOR non-default <code>server_ip</code>) and refuses live re-targeting (<code>TargetMismatchError</code>).",
+          "Maintains a persistent <code>topicsOnly=True</code> <code>MultiSubscriber('/')</code> for discovery and a <code>/.schema/struct:</code> subscriber for live struct decoding.",
+          "<code>get_multiple_with_metadata()</code> reads one atomic <code>ntcore.Value</code> snapshot per topic (sequential across topics), normalizing unavailable timestamps and placeholder <code>1</code> to <code>null</code>.",
+          "<code>set()</code> dispatches by Python type (<code>bool</code> before <code>int</code>) with optional <code>strict_type_check</code>. <code>subscribe_events()</code> tags initial snapshots as <code>immediate</code>."
+        ],
+        rule: "Zero MCP/FastMCP imports. The only server module allowed to import ntcore."
+      },
+      types: {
+        badge: "Layer 4 • Pure Helpers",
+        color: "var(--accent-pure)",
+        bg: "var(--accent-pure-bg)",
+        title: "Selectors, Normalization & Budgets",
+        path: "nt_mcp_server/nt_types.py",
+        loc: "384 LOC",
+        summary: "Stateless data utilities shared across layers: topic filtering semantics, JSON/numpy normalization, homogeneous list checks, statistical summaries, and hard character-budget trimming.",
+        responsibilities: [
+          "<code>TopicSelector</code> ORs entries within <code>prefixes</code>/<code>topics</code>, ANDs across kinds, computes narrowest <code>subscription_prefixes</code>, and flags <code>bare_root_only</code>.",
+          "<code>to_jsonable()</code> converts optional <code>numpy</code> scalars/arrays and marks raw byte buffers without schema context.",
+          "<code>timing_stats()</code> &amp; <code>summarize()</code> compute <code>min</code>, <code>max</code>, <code>mean</code>, population <code>std</code>, <code>effective_hz</code>, and <code>max_gap_seconds</code>.",
+          "<code>enforce_max_chars()</code> + <code>round_robin_rows()</code> fairly trim rows so serialized JSON never exceeds the 60,000-char ceiling."
+        ],
+        rule: "Pure functions only — zero ntcore connection state."
+      },
+      structs: {
+        badge: "Layer 4 • Pure Binary Decoder",
+        color: "var(--accent-pure)",
+        bg: "var(--accent-pure-bg)",
+        title: "WPILib Packed Struct Decoder",
+        path: "nt_mcp_server/nt_structs.py",
+        loc: "129 LOC",
+        summary: "Decodes WPILib struct.adoc binary payloads (struct:Name and struct:Name[]) into plain JSON dicts/lists using schemas published dynamically over NetworkTables.",
+        responsibilities: [
+          "Parses schema declarations with <code>@lru_cache(maxsize=128)</code> supporting primitives, nested structs, fixed arrays, char strings, enums, and packed bitfields.",
+          "Resolves schemas afresh per value via callback (<code>/.schema/struct:&lt;Name&gt;</code>) with cycle/depth guards (max depth 32, max 64 KB schema).",
+          "Validates finite floats and exact byte consumption.",
+          "Returns explicit <code>{type_str, byte_length, reason}</code> markers for <code>missing_schema</code>, <code>invalid_schema</code>, <code>invalid_payload</code>, or <code>unsupported_type</code>."
+        ],
+        rule: "Pure decoder — receives schema text via callback, holds no NT state."
+      },
+      nt4_bus: {
+        badge: "Network Protocol",
+        color: "var(--accent-nt)",
+        bg: "var(--accent-nt-bg)",
+        title: "NetworkTables 4 (NT4) Protocol Bus",
+        path: "TCP / WebSocket :5810",
+        loc: "pyntcore 2026.2.2",
+        summary: "WPILib's NT4 pub/sub wire protocol connecting the MCP server's NTManager client to either a local RobotPy sim (127.0.0.1:5810) or a physical roboRIO over the team radio.",
+        responsibilities: [
+          "<strong>Telemetry Topics:</strong> Robot state &amp; subsystem values (<code>/SmartDashboard/*</code>, <code>/limelight/*</code>, etc.); topics announce only after their first published value.",
+          "<strong>Struct Schemas:</strong> Binary schema definitions on <code>/.schema/struct:*</code> enabling automatic Pose2d/SwerveModuleState JSON decoding.",
+          "<strong>Debug Channel:</strong> JSON request/reply topics <code>/Debug/Req</code> &amp; <code>/Debug/Resp</code> plus telemetry <code>/Debug/Beat</code>, <code>/Debug/LoopMs</code>, and <code>/Debug/ActiveRequest</code>."
+        ],
+        rule: "NT4 deduplicates identical consecutive writes; clients receive values only after subscribing."
+      },
+      robot_code: {
+        badge: "Remote Runtime",
+        color: "var(--accent-robot)",
+        bg: "var(--accent-robot-bg)",
+        title: "FRC Robot / RobotPy Simulation",
+        path: "robot.py (Target Project)",
+        loc: "WPILib / RobotPy",
+        summary: "The user's robot program running either locally via python -m robotpy sim or deployed on a roboRIO, hosting the authoritative NT4 server on port 5810.",
+        responsibilities: [
+          "Hosts the NT4 server publishing live telemetry and WPILib struct schemas.",
+          "Optional live debugging hooks: constructs <code>self.debug = DebugAgent(self)</code> at the end of <code>robotInit()</code> and calls <code>self.debug.periodic()</code> at the end of <code>robotPeriodic()</code>.",
+          "Dual-NIC laptop setup (Ethernet/USB to robot radio + Wi-Fi for internet) allows AI agents to talk to both LLMs and a physical robot."
+        ],
+        rule: "Disable DebugAgent on competition robots via DebugAgent(self, enabled=False)."
+      },
+      debug_agent: {
+        badge: "Standalone Robot Module",
+        color: "var(--accent-dbg)",
+        bg: "var(--accent-dbg-bg)",
+        title: "Robot-Side DebugAgent (v1.0)",
+        path: "nt_mcp_server/debug_agent.py",
+        loc: "940 LOC",
+        summary: "Single self-contained file copied into the robot project root next to robot.py. Services JSON ops on the robot loop thread and installs a non-crashing runtime guard.",
+        responsibilities: [
+          "Services at most one pending <code>/Debug/Req</code> per <code>periodic()</code> call, marking <code>/Debug/ActiveRequest</code> while running and incrementing <code>/Debug/Beat</code> &amp; <code>/Debug/LoopMs</code>.",
+          "4 ops: <code>status</code> (token-exempt), <code>run</code> (persistent namespace seeded with <code>robot</code>, <code>wpilib</code>, <code>commands2</code>, <code>ntcore</code> &amp; project modules; 8 KB clip), <code>inspect</code>, and <code>logs</code>.",
+          "Idempotently wraps <code>robotPeriodic</code> and mode <code>*Init</code>/<code>*Periodic</code> callbacks; coalesces identical tracebacks via SHA-256 into a 200-entry × 2 KB log ring.",
+          "Enforces <code>hmac.compare_digest</code> token check, 32-ID dedup ring, and complete no-op mode when <code>enabled=False</code>."
+        ],
+        rule: "Never imports nt_mcp_server — stdlib + ntcore only. Changes live in RAM only; redeploy resets everything."
+      },
+      clients: {
+        badge: "External Actor",
+        color: "var(--accent-mcp)",
+        bg: "var(--accent-mcp-bg)",
+        title: "AI Coding Agents & MCP Hosts",
+        path: "opencode.jsonc / claude / codex",
+        loc: "MCP stdio",
+        summary: "LLM-powered engineering agents that spawn nt-mcp-server over standard I/O (typically via uv run or uvx from Git) to inspect telemetry, record test runs, and verify fixes.",
+        responsibilities: [
+          "Discovers 17 tools with typed JSON schemas, descriptions, and MCP readOnly/destructive annotations.",
+          "Uses live tools for inspection/testing and offline recording tools even when disconnected from the robot."
+        ],
+        rule: "Never touches NetworkTables directly; all traffic passes through FastMCP stdio."
+      },
+      storage: {
+        badge: "Local Persistence",
+        color: "var(--accent-rec)",
+        bg: "var(--accent-rec-bg)",
+        title: "NDJSON Recordings & Sidecar Metadata",
+        path: "./recordings/ (or NT_RECORDINGS_DIR)",
+        loc: "Filesystem",
+        summary: "Windows-safe timestamped NDJSON files paired with .meta.json sidecars created by Recorder and consumed by offline query/discovery tools.",
+        responsibilities: [
+          "<code>nt-record-YYYY-MM-DDTHHMMSSZ-&lt;8hex&gt;.ndjson</code>: one JSON object per event with <code>time</code> (NT clock), <code>capture_time</code> (wall clock), <code>topic</code>, <code>value</code>, and optional <code>immediate: true</code>.",
+          "<code>*.meta.json</code>: schema v1 capture timing, selectors, <code>label</code>, byte/row caps, and <code>stop_reason</code>.",
+          "Legacy recordings without sidecars automatically fall back to <code>time_basis='event'</code> and <code>duration_source='event_span'</code>."
+        ],
+        rule: "Offline tools refuse to read any file currently open by an active server-managed Recorder."
+      },
+      config: {
+        badge: "Runtime Environment",
+        color: "var(--text-muted)",
+        bg: "var(--accent-ext-bg)",
+        title: "Environment Configuration",
+        path: "Process Environment Variables",
+        loc: "2 Env Vars",
+        summary: "Minimal zero-config defaults with two optional environment variables for recording storage location and robot debug authentication.",
+        responsibilities: [
+          "<code>NT_RECORDINGS_DIR</code>: Overrides default <code>./recordings</code> directory for both live capture and offline tools (also overridable per call via <code>output_dir</code>).",
+          "<code>NT_DEBUG_TOKEN</code>: Shared secret sent by <code>DebugClient</code> and verified via constant-time HMAC comparison by <code>DebugAgent</code> (exempt for <code>nt_debug_status</code>)."
+        ],
+        rule: "No config file is required to launch the server."
+      },
+      tests: {
+        badge: "Verification & Docs",
+        color: "var(--text-muted)",
+        bg: "var(--accent-ext-bg)",
+        title: "Integration Tests, CLI Checks & Skills",
+        path: "tests/ • integration/ • tools/ • skills/",
+        loc: "7 Pytest Modules",
+        summary: "Real integration tests spinning up in-process ntcore NT4 servers on 127.0.0.1:5810 (no mocks), plus end-to-end MCP client verification and workflow skills.",
+        responsibilities: [
+          "7 test modules: <code>test_nt_manager</code>, <code>test_mcp_server</code>, <code>test_nt_recorder</code>, <code>test_nt_structs</code>, <code>test_debug_agent</code>, <code>test_debug_tools</code>, <code>test_response_budgets</code>.",
+          "Run via <code>uv run --with pytest pytest tests/ -v</code> (requires port 5810 free).",
+          "<code>skills/nt-mcp-workflow/</code> packages operational guidance for AI agents (recording, replay, dual-NIC setup, analysis gotchas)."
+        ],
+        rule: "conftest.py is intentionally omitted; each module owns its own loopback NT4 server fixture."
+      }
+    };
+
+    // =========================================================================
+    // 17 MCP TOOLS REFERENCE DATA
+    // =========================================================================
+    const TOOLS = [
+      { name: "nt_connect", cat: "connection", kind: "live", mode: "async", target: "NTManager.connect", desc: "Connect to 127.0.0.1:5810, team_number, or server_ip/port. Refuses ambiguous or live re-targets; stops failed attempts on timeout." },
+      { name: "nt_disconnect", cat: "connection", kind: "live", mode: "sync", target: "NTManager.disconnect", desc: "Requests all active recorders to stop and shuts down the NT4 client and cached subscriptions." },
+      { name: "nt_connection_info", cat: "connection", kind: "live", mode: "sync", target: "NTManager.connection_info", desc: "Returns connected state, remote peers, resolved target dict, and installed package version." },
+
+      { name: "nt_read_topics", cat: "live", kind: "live", mode: "async", target: "NTManager.get_multiple*", desc: "Reads one or more exact topics (decoded structs included). Optional include_metadata=True adds atomic per-topic type/valid/timestamps." },
+      { name: "nt_wait_for_value", cat: "live", kind: "live", mode: "async", target: "NTManager.wait_for_value", desc: "Waits up to 60s for a single topic using a scoped subscriber; supports match_value equality and wait_for_change." },
+      { name: "nt_get_topic_info", cat: "live", kind: "live", mode: "async", target: "NTManager.get_info", desc: "Returns a topic's NT name, type_str (e.g., struct:Pose2d, double), and properties JSON, or null if not yet announced." },
+      { name: "nt_write_topics", cat: "live", kind: "live", mode: "sync", target: "NTManager.set_multiple", desc: "Publishes one or more topic/value pairs sequentially with per-topic ok/warning results; strict_type_check refuses known mismatches." },
+      { name: "nt_list_topics", cat: "live", kind: "live", mode: "async", target: "NTManager.list_topics", desc: "Lists announced NT topics filtered by ANDed prefix, regex, and/or wildcard." },
+
+      { name: "nt_start_recording", cat: "recording", kind: "live", mode: "async", target: "nt_recorder.Recorder", desc: "Starts background NDJSON capture (default 100 MiB cap, optional max_rows, label, selectors, decimator) and returns recording_id immediately." },
+      { name: "nt_stop_recording", cat: "recording", kind: "live", mode: "async", target: "Recorder / receipt cache", desc: "Closes an active recording (or returns a reaped early-stop receipt) with compact value-free timing, counts, and topic preview." },
+
+      { name: "nt_list_recordings", cat: "offline", kind: "offline", mode: "sync", target: "nt_recorder.list_recordings", desc: "Lists closed .ndjson recordings newest-first with file stats and sidecar capture timing/label/stop_reason." },
+      { name: "nt_get_recording_info", cat: "offline", kind: "offline", mode: "sync", target: "nt_recorder.get_recording_info", desc: "Returns full-file metadata and a bounded filtered topic list (≤1000); include_activity=True adds per-topic Hz, gaps, and last-change age." },
+      { name: "nt_query_recording", cat: "offline", kind: "offline", mode: "sync", target: "describe_window + readers", desc: "Queries closed recordings in samples, summary, or windows mode with capture/event clock bounds, decimation, and 5k-row / 60k-char ceilings." },
+
+      { name: "nt_debug_status", cat: "debug", kind: "debug", mode: "async", target: "DebugClient.status", desc: "Token-exempt probe checking DebugAgent presence, version, robot class, DS mode, loop_count, last_loop_ms, and token_required." },
+      { name: "nt_debug_run", cat: "debug", kind: "debug", mode: "async", target: "DebugClient.request('run')", desc: "Executes Python (auto/eval/exec) in the agent's persistent namespace; clips result/stdout/stderr to 8 KB each and optionally drains logs." },
+      { name: "nt_debug_inspect", cat: "debug", kind: "debug", mode: "async", target: "DebugClient.request('inspect')", desc: "Resolves a dotted path in the live namespace and returns repr, qualified type, callable signature/doc, and optional public members." },
+      { name: "nt_debug_logs", cat: "debug", kind: "debug", mode: "async", target: "DebugClient.request('logs')", desc: "Reads coalesced runtime errors & captured output from the robot's 200-entry ring using since/next_seq cursor and optional clear." }
+    ];
+
+    // =========================================================================
+    // UI LOGIC
+    // =========================================================================
+    const inspectorEl = document.getElementById("inspectorPanel");
+    let selectedNodeId = "init";
+    let activeFlow = "all";
+
+    function renderInspector(nodeId) {
+      const n = NODES[nodeId] || NODES.init;
+      selectedNodeId = nodeId;
+
+      document.querySelectorAll(".arch-node").forEach(el => {
+        el.classList.toggle("selected", el.dataset.id === nodeId);
+      });
+
+      inspectorEl.innerHTML = `
+        <span class="inspector-badge" style="color:${n.color}; background:${n.bg}; border:1px solid color-mix(in srgb, ${n.color} 35%, transparent)">${n.badge}</span>
+        <h2>${n.title}</h2>
+        <div class="inspector-path">
+          <span>${n.path}</span>
+          <span>${n.loc}</span>
+        </div>
+        <p>${n.summary}</p>
+        <div class="inspector-section-title">Key Responsibilities &amp; APIs</div>
+        <ul class="inspector-list">
+          ${n.responsibilities.map(item => `<li>${item}</li>`).join("")}
+        </ul>
+        <div class="rule-callout"><strong>Invariant:</strong> ${n.rule}</div>
+      `;
+    }
+
+    function applyFlowFilter(flow) {
+      activeFlow = flow;
+      document.querySelectorAll(".diagram-toolbar .filter-pill").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.flow === flow);
+      });
+
+      const elements = document.querySelectorAll("#archSvg .arch-node, #archSvg .arch-edge");
+      elements.forEach(el => {
+        const flows = (el.dataset.flows || "all").split(/\s+/);
+        const match = flow === "all" || flows.includes(flow);
+        el.classList.toggle("dimmed", !match);
+        if (el.classList.contains("arch-edge")) {
+          el.classList.toggle("highlighted-edge", flow !== "all" && match);
+        }
+      });
+    }
+
+    function renderToolsTable(category = "all") {
+      const tbody = document.getElementById("toolsTableBody");
+      const filtered = category === "all" ? TOOLS : TOOLS.filter(t => t.cat === category);
+      tbody.innerHTML = filtered.map(t => {
+        const kindTag = t.kind === "offline"
+          ? `<span class="tag tag-offline">OFFLINE</span>`
+          : t.kind === "debug"
+            ? `<span class="tag tag-debug">LIVE • DEBUG</span>`
+            : `<span class="tag tag-live">LIVE • NT4</span>`;
+        const modeTag = t.mode === "async"
+          ? `<span class="tag tag-async">async</span>`
+          : `<span class="tag tag-sync">sync</span>`;
+        return `
+          <tr>
+            <td><code style="font-weight:700; color:var(--text)">${t.name}</code></td>
+            <td>${kindTag}</td>
+            <td>${modeTag}</td>
+            <td><code style="color:var(--text-muted)">${t.target}</code></td>
+            <td style="color:var(--text-muted)">${t.desc}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    // Event bindings: Nodes
+    document.querySelectorAll("#archSvg .arch-node").forEach(node => {
+      node.addEventListener("click", () => renderInspector(node.dataset.id));
+    });
+
+    // Event bindings: Flow filters
+    document.querySelectorAll(".diagram-toolbar .filter-pill").forEach(btn => {
+      btn.addEventListener("click", () => applyFlowFilter(btn.dataset.flow));
+    });
+
+    // Event bindings: View tabs
+    document.querySelectorAll(".nav-tab").forEach(tab => {
+      tab.addEventListener("click", () => {
+        const target = tab.dataset.view;
+        document.querySelectorAll(".nav-tab").forEach(t => {
+          const isActive = t.dataset.view === target;
+          t.classList.toggle("active", isActive);
+          t.setAttribute("aria-selected", String(isActive));
+        });
+        document.querySelectorAll(".view-section").forEach(sec => {
+          sec.classList.toggle("active", sec.id === `view-${target}`);
+        });
+      });
+    });
+
+    // Event bindings: Tool category filters
+    document.querySelectorAll("#toolFilters .filter-pill").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#toolFilters .filter-pill").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        renderToolsTable(btn.dataset.cat);
+      });
+    });
+
+    // Theme toggle
+    const themeBtn = document.getElementById("themeToggle");
+    themeBtn.addEventListener("click", () => {
+      const root = document.documentElement;
+      const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      themeBtn.textContent = next === "dark" ? "☀ Theme" : "☾ Theme";
+    });
+
+    // Export standalone SVG with resolved CSS variables
+    document.getElementById("exportSvgBtn").addEventListener("click", () => {
+      const svg = document.getElementById("archSvg");
+      const clone = svg.cloneNode(true);
+      const computed = getComputedStyle(document.documentElement);
+      let markup = new XMLSerializer().serializeToString(clone);
+      markup = markup.replace(/var\((--[a-zA-Z0-9-]+)\)/g, (_, name) => {
+        const val = computed.getPropertyValue(name).trim();
+        return val || "#888";
+      });
+      const blob = new Blob([markup], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "nt-mcp-server-architecture.svg";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+
+    // Initial render
+    renderInspector("init");
+    renderToolsTable("all");
+  </script>
+</body>
+</html>
