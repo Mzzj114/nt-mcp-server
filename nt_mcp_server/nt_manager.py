@@ -425,7 +425,6 @@ class NTManager:
         timeout: float,
         until: Callable[[Any], bool] | None = None,
         after_time_us: int | None = None,
-        poll_interval: float = 0.01,
         scoped: bool = False,
         wait_for_change: bool = False,
     ) -> dict[str, Any]:
@@ -481,7 +480,7 @@ class NTManager:
                     "time_us": snapshot.time() if valid else 0,
                     "elapsed_seconds": now - start,
                 }
-            await asyncio.sleep(min(poll_interval, deadline - now))
+            await asyncio.sleep(min(0.01, deadline - now))
             snapshot = read()
 
     def _announcement_wait(self, topic: str) -> Iterator[float]:

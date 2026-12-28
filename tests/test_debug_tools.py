@@ -13,10 +13,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import sys
 import threading
 import time
-import types
 from collections.abc import AsyncIterator, Iterator
 
 import ntcore
@@ -865,21 +863,32 @@ def test_trimmer_bounds_an_oversized_inspect_signature() -> None:
     assert len(trimmed["signature"]) < original_length
 
 
+def test_trimmer_bounds_run_exception_traceback() -> None:
+    trace = "\x01" * 12_000
+    trimmed = _trim_debug_response({
+        "state": "ok",
+        "exception": {"type": "ValueError", "message": "bad", "traceback": trace},
+    })
+    assert len(json.dumps(trimmed)) <= 60_000
+    assert trimmed["truncated"] is True
+    assert 0 < len(trimmed["exception"]["traceback"]) < len(trace)
+    assert trimmed["exception"]["type"] == "ValueError"
+
+
 def test_trimmer_keeps_short_error_codes_intact() -> None:
     """Codes are machine-readable: passes driven by other fields must not halve them."""
     response = {
         "state": "error",
-        "error": "module_not_loaded",
-        "message": "module 'demo' is not loaded",
-        "warnings": [f"warning {index} " + "w" * 200 for index in range(4000)],
+        "error": "invalid_request",
+        "message": "invalid target: " + "x" * 70_000,
     }
 
     trimmed = _trim_debug_response(response)
 
     assert len(json.dumps(trimmed)) <= 60_000
     assert trimmed["truncated"] is True
-    assert trimmed["error"] == "module_not_loaded"
-    assert trimmed["message"] == "module 'demo' is not loaded"
+    assert trimmed["error"] == "invalid_request"
+    assert trimmed["message"].startswith("invalid target: ")
 
 
 @pytest.mark.anyio

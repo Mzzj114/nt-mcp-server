@@ -18,7 +18,6 @@ import pytest
 
 from nt_mcp_server.nt_manager import (
     DEFAULT_SERVER_IP,
-    DEFAULT_SERVER_PORT,
     NTManager,
     AmbiguousTargetError,
     StreamDecimator,

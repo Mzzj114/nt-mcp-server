@@ -1,8 +1,8 @@
 """Client half of the robot debug protocol over NetworkTables.
 
-Sends JSON requests on ``<prefix>/Req``, waits for correlated JSON replies on
-``<prefix>/Resp``, and diagnoses timeouts using ``<prefix>/Beat`` and
-``<prefix>/ActiveRequest``. Contains no FastMCP imports.
+Sends JSON requests on ``/Debug/Req``, waits for correlated JSON replies on
+``/Debug/Resp``, and diagnoses timeouts using ``/Debug/Beat`` and
+``/Debug/ActiveRequest``. Contains no FastMCP imports.
 
 Timeout diagnosis:
 - ``ActiveRequest`` matches this id -> ``still_running`` with ``request_started=True``
@@ -34,29 +34,23 @@ __all__ = [
     "DebugClient",
     "MAX_REQUEST_BYTES",
     "ERROR_AGENT_NOT_INSTALLED",
-    "ERROR_UNAUTHORIZED",
     "ERROR_LOOP_STALLED",
     "ERROR_STILL_RUNNING",
-    "ERROR_DUPLICATE_REQUEST_ID",
     "ERROR_BUSY",
     "ERROR_INVALID_REQUEST",
     "ERROR_REQUEST_TOO_LARGE",
     "ERROR_INVALID_RESPONSE",
-    "ERROR_UNKNOWN_OP",
     "ERROR_TIMEOUT",
     "ERROR_NOT_CONNECTED",
 ]
 
 ERROR_AGENT_NOT_INSTALLED = "agent_not_installed"
-ERROR_UNAUTHORIZED = "unauthorized"
 ERROR_LOOP_STALLED = "loop_stalled"
 ERROR_STILL_RUNNING = "still_running"
-ERROR_DUPLICATE_REQUEST_ID = "duplicate_request_id"
 ERROR_BUSY = "busy"
 ERROR_INVALID_REQUEST = "invalid_request"
 ERROR_REQUEST_TOO_LARGE = "request_too_large"
 ERROR_INVALID_RESPONSE = "invalid_response"
-ERROR_UNKNOWN_OP = "unknown_op"
 ERROR_TIMEOUT = "timeout"
 ERROR_NOT_CONNECTED = "not_connected"
 
@@ -125,28 +119,18 @@ def _unusable_reply(value: Any) -> str | None:
 class DebugClient:
     """Send requests to :class:`~nt_mcp_server.debug_agent.DebugAgent`."""
 
-    def __init__(
-        self,
-        manager: NTManager,
-        *,
-        token: str | None = None,
-        prefix: str = "/Debug",
-    ) -> None:
+    _req_topic = "/Debug/Req"
+    _resp_topic = "/Debug/Resp"
+    _beat_topic = "/Debug/Beat"
+    _active_topic = "/Debug/ActiveRequest"
+
+    def __init__(self, manager: NTManager) -> None:
         self.manager = manager
-        self._token = token if token is not None else os.environ.get("NT_DEBUG_TOKEN")
-        trimmed = str(prefix).strip("/")
-        self.prefix = f"/{trimmed}" if trimmed else ""
-        self._req_topic = self._topic("Req")
-        self._resp_topic = self._topic("Resp")
-        self._beat_topic = self._topic("Beat")
-        self._active_topic = self._topic("ActiveRequest")
+        self._token = os.environ.get("NT_DEBUG_TOKEN")
 
     def next_request_id(self) -> str:
         """Return a process-unique request id (``<session>-<counter>``)."""
         return f"{_SESSION_PREFIX}-{next(_REQUEST_COUNTER)}"
-
-    def _topic(self, name: str) -> str:
-        return f"{self.prefix}/{name}"
 
     # -- public API --------------------------------------------------------
 

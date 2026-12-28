@@ -1229,12 +1229,7 @@ _DEBUG_TEXT_FIELDS = (
 # machine error codes never get cut in half.
 _DEBUG_LONG_TEXT_FIELDS = ("error", "message", "hint")
 _DEBUG_LONG_TEXT_THRESHOLD = 512
-_DEBUG_NAME_LISTS = (
-    "warnings",
-    "members",
-    "namespace_keys",
-    "loaded_project_modules",
-)
+_DEBUG_NAME_LISTS = ("members", "namespace_keys")
 
 
 def _serialized_size(response: dict) -> int | None:
@@ -1280,11 +1275,6 @@ def _trim_debug_fields(response: dict, touched: set[str]) -> bool:
             exception["traceback"] = value
             touched.add("exception")
             changed = True
-    value, hit = _halve_text(response.get("traceback"))
-    if hit:
-        response["traceback"] = value
-        touched.add("traceback")
-        changed = True
     for key in ("records", "logs"):
         items = response.get(key)
         if not isinstance(items, list):

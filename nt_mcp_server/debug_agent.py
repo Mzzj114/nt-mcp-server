@@ -110,9 +110,6 @@ TOKEN_EXEMPT_OPS = frozenset({"status"})
 
 _RUN_FILENAME = "<debug-run>"
 
-# Sentinel recorded in the undo history for a name the patch created.
-_MISSING = object()
-
 TEST_WARNING = (
     "nt-debug-agent: debug channel enabled. This channel executes arbitrary "
     "Python on the robot; it is for testing only. Construct DebugAgent(..., "
@@ -212,9 +209,6 @@ class DebugAgent:
         # exception path only when the loop body did not already run it.
         self._service_count = 0
 
-        # Filled by ``_install_loop_guards`` below.
-        self._wrapped_loop_methods: list[str] = []
-
         # Runtime log ring. ``_log_keys`` runs parallel to ``_log_ring`` and
         # holds the coalescing key of error records (None for other kinds).
         self._log_ring: deque[dict[str, Any]] = deque(maxlen=LOG_LIMIT)
@@ -234,7 +228,7 @@ class DebugAgent:
 
         # Installed last: the guard closes over the ring above, and a robot with
         # none of the loop callbacks (a stub in a test) simply gets none.
-        self._wrapped_loop_methods = self._install_loop_guards()
+        self._install_loop_guards()
 
         if self._enabled:
             print(TEST_WARNING, file=sys.stderr)
@@ -787,25 +781,24 @@ class DebugAgent:
     def _loop_method(robot_class: type, name: str) -> types.FunctionType | None:
         """The plain function a robot class uses for loop callback ``name``."""
         for candidate in robot_class.__mro__:
-            raw = candidate.__dict__.get(name, _MISSING)
-            if raw is _MISSING:
+            if name not in candidate.__dict__:
                 continue
+            raw = candidate.__dict__[name]
             # Only ordinary methods: rebinding a static/classmethod as a plain
             # function would change how it binds.
             return raw if isinstance(raw, types.FunctionType) else None
         return None
 
-    def _install_loop_guards(self) -> list[str]:
-        """Guard the robot's loop callbacks in place; return the names wrapped.
+    def _install_loop_guards(self) -> None:
+        """Guard the robot's loop callbacks in place.
 
         Idempotent: a previously installed guard is unwrapped first, so a class
         shared by several agents ends up with exactly one guard layer no matter
         how many agents are constructed over it.
         """
         if not self._enabled:
-            return []
+            return
         robot_class = type(self._robot)
-        wrapped: list[str] = []
         for name in LOOP_METHOD_NAMES:
             method = self._loop_method(robot_class, name)
             if method is None:
@@ -815,8 +808,6 @@ class DebugAgent:
                 setattr(robot_class, name, guard)
             except (AttributeError, TypeError):  # pragma: no cover - exotic class
                 continue
-            wrapped.append(name)
-        return wrapped
 
     def _record_error(self, exc: BaseException) -> None:
         """Record ``exc`` in the log ring, coalescing identical full tracebacks.

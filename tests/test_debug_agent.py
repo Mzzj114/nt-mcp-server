@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import time
-import traceback
 from collections.abc import Iterator
 
 import ntcore
@@ -102,6 +101,21 @@ def test_run_reports_an_exception_and_captures_print() -> None:
     assert "hello" in response["stdout"]
     assert response["exception"]["type"] == "ZeroDivisionError"
     assert "ZeroDivisionError" in response["exception"]["traceback"]
+
+
+def test_run_can_leave_output_on_the_robot(capsys) -> None:
+    agent = make_agent(capture_stdout=False)
+    status = agent._handle_request({"id": "status", "op": "status"})
+    assert status["config"]["capture_stdout"] is False
+    capsys.readouterr()  # Discard the agent startup warning.
+    response = agent._handle_request({
+        "id": "run", "op": "run",
+        "args": {"code": "import sys; print('out'); print('err', file=sys.stderr)"},
+    })
+    assert response["stdout"] == response["stderr"] == ""
+    captured = capsys.readouterr()
+    assert captured.out == "out\n"
+    assert captured.err == "err\n"
 
 
 def test_run_truncates_an_oversized_result() -> None:
@@ -375,7 +389,6 @@ def test_robot_periodic_exception_is_captured(nt_server) -> None:
     # would leave stale /Debug values for later client tests in this process.
     agent = DebugAgent(robot, nt_instance=nt_server)
 
-    assert "robotPeriodic" in agent._wrapped_loop_methods
     robot.robotPeriodic()  # must not raise
 
     assert any("periodic boom" in record["text"] for record in agent._logs()["records"])
@@ -402,9 +415,6 @@ def test_loop_guard_is_installed_once_per_class() -> None:
     second = DebugAgent(CountingRobot())
     robot = CountingRobot()
 
-    assert set(first._wrapped_loop_methods) == {"robotPeriodic", "teleopPeriodic"}
-    assert set(second._wrapped_loop_methods) == {"robotPeriodic", "teleopPeriodic"}
-
     # Exactly one guard layer sits on the class.
     installed = CountingRobot.__dict__["teleopPeriodic"]
     assert getattr(installed, "__debug_agent_guard__", False) is True
@@ -414,6 +424,7 @@ def test_loop_guard_is_installed_once_per_class() -> None:
 
     robot.teleopPeriodic()
     robot.teleopPeriodic()
+    assert robot.calls == 2
 
     boom = [r for r in second._logs()["records"] if "teleop boom" in r["text"]]
     assert len(boom) == 1
@@ -633,7 +644,6 @@ def test_disabled_agent_installs_nothing(nt_server) -> None:
 
     agent = DebugAgent(robot, enabled=False, nt_instance=nt_server)
 
-    assert agent._wrapped_loop_methods == []
     assert FakeRobot.__dict__["robotPeriodic"] is installed_before
     agent.periodic()
     after = (
