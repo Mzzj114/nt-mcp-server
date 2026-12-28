@@ -827,7 +827,6 @@ async def nt_start_recording(
         manager,
         output_dir=dir_,
         prefixes=prefixes,
-        duration=None,
         sample_interval=sample_interval,
         change_only=change_only,
         max_capture_rows=max_rows,
@@ -1130,7 +1129,6 @@ def nt_query_recording(
             last_seconds=last_seconds,
             time_basis=time_basis,
         )
-        time_basis = window["basis"]
     except ValueError as exc:
         return {
             "recording_id": recording_id,
@@ -1141,55 +1139,25 @@ def nt_query_recording(
             "truncated": False,
         }
     if output == "windows":
-        windows = nt_recorder.get_windows(
-            prefixes=prefixes,
-            topics=topics,
-            regex=regex,
-            wildcard=wildcard,
+        result = nt_recorder.get_windows(
+            selector=selector,
             recording_id=recording_id,
             output_dir=dir_,
             limit=limit,
             gap_seconds=window_gap_seconds,
-            time_basis=time_basis,
-            return_meta=True,
             window=window,
         )
-        return _bounded_events(
-            {
-                "recording_id": recording_id,
-                "window": windows["window"],
-                "topics": windows["topics"],
-                "total_rows": windows["total_rows"],
-            },
-            "topics",
-            "windows",
-            max_rows,
+    else:
+        result = nt_recorder.subscribe_offline(
+            selector=selector,
+            recording_id=recording_id,
+            output_dir=dir_,
+            limit=limit,
+            sample_interval=sample_interval,
+            window=window,
         )
-    result = nt_recorder.subscribe_offline(
-        prefixes=prefixes,
-        recording_id=recording_id,
-        output_dir=dir_,
-        limit=limit,
-        sample_interval=sample_interval,
-        format="samples",
-        return_meta=True,
-        topics=topics,
-        regex=regex,
-        wildcard=wildcard,
-        time_basis=time_basis,
-        window=window,
-    )
-    return _bounded_events(
-        {
-            "recording_id": recording_id,
-            "window": result["window"],
-            "topics": result["topics"],
-            "total_rows": result["total_rows"],
-        },
-        "topics",
-        output,
-        max_rows,
-    )
+    result["recording_id"] = recording_id
+    return _bounded_events(result, "topics", output, max_rows)
 
 
 # -- robot-side debug agent ------------------------------------------------

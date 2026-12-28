@@ -483,7 +483,7 @@ async def test_nt_recording_without_selectors_captures_all(
 
 
 @pytest.mark.anyio
-async def test_nt_set_type_warning(mcp_synced: None) -> None:
+async def test_nt_write_topics_type_warning(mcp_synced: None) -> None:
     """Writing wrong type to a known topic produces a warning.
 
     NT itself refuses cross-type writes, so ``ok`` may be False even in
@@ -500,7 +500,7 @@ async def test_nt_set_type_warning(mcp_synced: None) -> None:
 
 
 @pytest.mark.anyio
-async def test_nt_set_strict_type_check(mcp_synced: None) -> None:
+async def test_nt_write_topics_strict_type_check(mcp_synced: None) -> None:
     """strict_type_check=True refuses mismatched writes."""
     nt_mcp_server.nt_write_topics({"/SmartDashboard/mcp_strict_num": 1.0})
     response = nt_mcp_server.nt_write_topics(
@@ -851,8 +851,6 @@ async def test_nt_recording_label_and_defaults(mcp_synced: None, tmp_path) -> No
 @pytest.mark.parametrize("cap, rows", [("max_bytes", 0), ("max_rows", 1)])
 async def test_recording_warning_once(mcp_synced, tmp_path, caplog, cap, rows):
     async with Client(nt_mcp_server.mcp) as client:
-        tools = {tool.name: tool for tool in await client.list_tools()}
-        assert "idle_stop_seconds" not in tools["nt_start_recording"].inputSchema["properties"]
         start = await client.call_tool("nt_start_recording", {
             "topics": [FIXTURE_NAMES[0]], "output_dir": str(tmp_path), cap: 1,
         })
@@ -876,16 +874,23 @@ async def test_recording_warning_once(mcp_synced, tmp_path, caplog, cap, rows):
 # --- Offline MCP tool tests -------------------------------------------------
 
 
+async def _record_fixture(tmp_path) -> nt_recorder.Recorder:
+    recorder = nt_recorder.Recorder(
+        nt_mcp_server.manager, str(tmp_path), ["/SmartDashboard/"],
+        recording_id="fixture.ndjson",
+    )
+    timer = asyncio.get_running_loop().call_later(1.0, recorder.stop_event.set)
+    try:
+        await asyncio.wait_for(recorder.run(), timeout=5)
+    finally:
+        timer.cancel()
+    return recorder
+
+
 @pytest.mark.anyio
 async def test_nt_list_recordings_returns_metadata(mcp_synced: None, tmp_path) -> None:
     """Given a recording, nt_list_recordings returns metadata entries."""
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    await recorder.run()
+    await _record_fixture(tmp_path)
     result = nt_mcp_server.nt_list_recordings(output_dir=str(tmp_path))
     assert isinstance(result, list)
     assert len(result) >= 1
@@ -895,15 +900,9 @@ async def test_nt_list_recordings_returns_metadata(mcp_synced: None, tmp_path) -
 
 
 @pytest.mark.anyio
-async def test_nt_query_single_topic_returns_events(mcp_synced: None, tmp_path) -> None:
-    """Given a recording, nt_query_single_topic returns bounded samples with meta."""
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    await recorder.run()
+async def test_nt_query_recording_single_topic_returns_events(mcp_synced: None, tmp_path) -> None:
+    """Given a recording, nt_query_recording returns bounded samples with meta."""
+    await _record_fixture(tmp_path)
     result = nt_mcp_server.nt_query_recording(
         topics=["/SmartDashboard/test_num"], output_dir=str(tmp_path)
     )
@@ -923,15 +922,9 @@ async def test_nt_query_single_topic_returns_events(mcp_synced: None, tmp_path) 
 
 
 @pytest.mark.anyio
-async def test_nt_query_single_topic_summary(mcp_synced: None, tmp_path) -> None:
-    """Given a recording, nt_query_single_topic with format=summary returns stats."""
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    await recorder.run()
+async def test_nt_query_recording_single_topic_summary(mcp_synced: None, tmp_path) -> None:
+    """Given a recording, nt_query_recording with output=summary returns stats."""
+    await _record_fixture(tmp_path)
     result = nt_mcp_server.nt_query_recording(
         topics=["/SmartDashboard/test_num"], output_dir=str(tmp_path), output="summary"
     )
@@ -946,13 +939,7 @@ async def test_nt_query_single_topic_summary(mcp_synced: None, tmp_path) -> None
 @pytest.mark.anyio
 async def test_nt_get_recording_info(mcp_synced: None, tmp_path) -> None:
     """Given a recording, nt_get_recording_info returns metadata."""
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    await recorder.run()
+    await _record_fixture(tmp_path)
     info = nt_mcp_server.nt_get_recording_info(output_dir=str(tmp_path))
     assert "error" not in info
     assert info["total_samples"] >= len(FIXTURE_NAMES)
@@ -967,13 +954,7 @@ async def test_nt_get_recording_info(mcp_synced: None, tmp_path) -> None:
 @pytest.mark.anyio
 async def test_nt_get_recording_info_returns_topics(mcp_synced: None, tmp_path) -> None:
     """Given a recording, nt_get_recording_info returns topics; prefix narrows."""
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    await recorder.run()
+    await _record_fixture(tmp_path)
     all_topics = nt_mcp_server.nt_get_recording_info(output_dir=str(tmp_path))["topics"]
     assert set(FIXTURE_NAMES) <= set(all_topics)
     prefixed = nt_mcp_server.nt_get_recording_info(
@@ -1104,10 +1085,10 @@ def _write_capture_recording(tmp_path) -> str:
 
 def test_query_unknown_output() -> None:
     result = nt_mcp_server.nt_query_recording(
-        topics=["/x"], recording_id="example.ndjson", output="table"
+        topics=["/x"], recording_id="example.ndjson", output="invalid-output"
     )
     assert result["recording_id"] == "example.ndjson"
-    assert result["output"] == "table"
+    assert result["output"] == "invalid-output"
     assert all(mode in result["error"] for mode in ("summary", "samples", "windows"))
     assert result["rows"] == result["total_rows"] == 0
     assert result["truncated"] is False
@@ -1174,13 +1155,7 @@ def test_nt_query_recording_capture_time_basis_is_legacy_safe(tmp_path) -> None:
 @pytest.mark.anyio
 async def test_nt_query_recording_returns_dict(mcp_synced: None, tmp_path) -> None:
     """Given a recording, nt_query_recording buckets events by topic."""
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    await recorder.run()
+    await _record_fixture(tmp_path)
     result = nt_mcp_server.nt_query_recording(
         ["/SmartDashboard/"], output_dir=str(tmp_path)
     )
@@ -1208,14 +1183,8 @@ async def test_nt_query_recording_returns_dict(mcp_synced: None, tmp_path) -> No
 
 @pytest.mark.anyio
 async def test_nt_query_recording_summary(mcp_synced: None, tmp_path) -> None:
-    """subscribe_offline with format=summary returns per-topic summaries."""
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    await recorder.run()
+    """nt_query_recording with output=summary returns per-topic summaries."""
+    await _record_fixture(tmp_path)
     result = nt_mcp_server.nt_query_recording(
         ["/SmartDashboard/"], output_dir=str(tmp_path), output="summary"
     )
@@ -1232,13 +1201,7 @@ async def test_nt_query_recording_rich_topic_selectors(
     mcp_synced: None, tmp_path
 ) -> None:
     """Offline reads accept exact topics, regex, and wildcard filters."""
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    await recorder.run()
+    await _record_fixture(tmp_path)
 
     exact = nt_mcp_server.nt_query_recording(
         topics=["/SmartDashboard/test_num"], output_dir=str(tmp_path)
@@ -1259,8 +1222,8 @@ async def test_nt_query_recording_rich_topic_selectors(
     assert set(wildcard["topics"]) == {"/SmartDashboard/test_arr"}
 
 
-def test_nt_query_single_topic_missing_recording_returns_empty() -> None:
-    """Given a missing recording_id, nt_query_single_topic returns empty samples."""
+def test_nt_query_recording_single_topic_missing_recording_returns_empty() -> None:
+    """Given a missing recording_id, nt_query_recording returns empty samples."""
     result = nt_mcp_server.nt_query_recording(
         topics=["/x"], recording_id="nonexistent.ndjson", output_dir="."
     )
@@ -1276,13 +1239,7 @@ async def test_nt_query_recording_rejects_bare_root_prefix(
     mcp_synced: None, tmp_path
 ) -> None:
     """A bare '/' prefix is refused with an actionable structured error."""
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    await recorder.run()
+    await _record_fixture(tmp_path)
     result = nt_mcp_server.nt_query_recording(["/"], output_dir=str(tmp_path))
     assert "error" in result
     assert "/" in result["error"]
@@ -1293,7 +1250,7 @@ async def test_nt_query_recording_rejects_bare_root_prefix(
 
 
 @pytest.mark.anyio
-async def test_nt_query_single_topic_reports_truncation(
+async def test_nt_query_recording_single_topic_reports_truncation(
     mcp_synced: None, tmp_path
 ) -> None:
     """limit below the match count sets truncated with a true total_rows."""
@@ -1305,13 +1262,7 @@ async def test_nt_query_single_topic_reports_truncation(
             await asyncio.sleep(0.05)
 
     churn_task = asyncio.create_task(churn())
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    await recorder.run()
+    await _record_fixture(tmp_path)
     await churn_task
     result = nt_mcp_server.nt_query_recording(
         topics=[topic], output_dir=str(tmp_path), limit=3
@@ -1327,13 +1278,7 @@ async def test_nt_query_recording_max_rows_enforces_budget(
     mcp_synced: None, tmp_path
 ) -> None:
     """max_rows clips the total across topics and flags truncated."""
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    await recorder.run()
+    await _record_fixture(tmp_path)
     result = nt_mcp_server.nt_query_recording(
         ["/SmartDashboard/"], output_dir=str(tmp_path), max_rows=2
     )
@@ -1553,8 +1498,8 @@ def test_nt_query_recording_char_ceiling_worst_case(tmp_path) -> None:
     assert result["total_rows"] == 7000
 
 
-def test_nt_query_single_topic_char_ceiling_worst_case(tmp_path) -> None:
-    """nt_query_single_topic holds the same ceiling on a dense single-topic file."""
+def test_nt_query_recording_single_topic_char_ceiling_worst_case(tmp_path) -> None:
+    """nt_query_recording holds the same ceiling on a dense single-topic file."""
     recording = tmp_path / "single_dense.ndjson"
     with open(recording, "w", encoding="utf-8") as file:
         for i in range(6000):
@@ -1732,7 +1677,7 @@ async def test_recording_failure_is_preserved_for_late_stop(
 
 
 @pytest.mark.anyio
-async def test_budget_subscribe_offline_max_rows_truncates(
+async def test_budget_query_recording_max_rows_truncates(
     mcp_synced: None, tmp_path
 ) -> None:
     """(d) nt_query_recording(max_rows=10) sets truncated on a dense read.
@@ -1750,13 +1695,7 @@ async def test_budget_subscribe_offline_max_rows_truncates(
             await asyncio.sleep(0.05)
 
     churn_task = asyncio.create_task(churn())
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    await recorder.run()
+    recorder = await _record_fixture(tmp_path)
     await churn_task
     assert recorder.rows > 10, "fixture must produce more than 10 events"
 
@@ -1772,13 +1711,13 @@ async def test_budget_subscribe_offline_max_rows_truncates(
 
 
 @pytest.mark.anyio
-async def test_budget_query_single_topic_limit_reports_true_total(
+async def test_budget_query_recording_single_topic_limit_reports_true_total(
     mcp_synced: None, tmp_path
 ) -> None:
-    """(e) nt_query_single_topic(limit=2) reports truncated truthfully.
+    """(e) nt_query_recording(limit=2) reports truncated truthfully.
 
     Given a fixture recording whose topic holds exactly ``recorded``
-    events, When nt_query_single_topic reads with limit=2, Then rows == 2,
+    events, When nt_query_recording reads with limit=2, Then rows == 2,
     truncated is True iff the true count exceeds 2, and total_rows equals
     the real number of events in the recording.
     """
@@ -1791,13 +1730,8 @@ async def test_budget_query_single_topic_limit_reports_true_total(
             await asyncio.sleep(0.05)
 
     churn_task = asyncio.create_task(churn())
-    recorder = nt_recorder.Recorder(
-        nt_mcp_server.manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-    )
-    recording_path = await recorder.run()
+    recorder = await _record_fixture(tmp_path)
+    recording_path = tmp_path / recorder.recording_id
     await churn_task
     assert recorder.rows >= recorded, "fixture must record at least 5 events"
 

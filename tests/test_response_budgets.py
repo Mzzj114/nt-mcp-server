@@ -1,4 +1,4 @@
-"""Offline regression coverage for response budgets shared with live sampling."""
+"""Regression coverage for offline recording query response budgets."""
 
 import json
 

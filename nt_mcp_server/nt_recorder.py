@@ -13,7 +13,7 @@ import time
 from typing import Any, Iterable, Iterator
 
 from .nt_manager import NTManager, StreamDecimator
-from .nt_types import TopicSelector, summarize, timing_stats
+from .nt_types import TopicSelector, timing_stats
 
 
 DEFAULT_MAX_BYTES = 100 * 1024 * 1024
@@ -22,14 +22,14 @@ DEFAULT_MAX_BYTES = 100 * 1024 * 1024
 class Recorder:
     """Write live NetworkTables events to an NDJSON file plus a ``.meta.json`` sidecar.
 
-    One JSON object per event: ``{"time": float, "topic": str, "value": jsonable}``.
-    The file is flushed after every line and closed when ``run`` returns.
-    When ``duration`` is None, runs until ``stop_event`` is set.
+    Each line stores ``time``, ``capture_time``, ``topic`` and ``value``.
+    Initial snapshots also carry ``immediate: true``. Each line is flushed
+    before continuing. Capture ends on ``stop_event`` or a limit.
 
-    Optional capture filters (all default None = unfiltered, uncapped):
+    Optional capture filters:
     ``sample_interval`` keeps at most one sample per topic per interval,
     ``change_only`` drops samples whose value changed by <= the threshold,
-    both via the same ``StreamDecimator`` used by ``NTManager.subscribe``.
+    both via ``StreamDecimator``.
     ``max_bytes`` limits complete NDJSON lines; ``max_capture_rows`` is optional.
     After ``run()``: ``rows`` (int), ``topics`` (sorted unique names written),
     ``truncated`` (True only when the cap stopped capture early), plus actual
@@ -43,17 +43,21 @@ class Recorder:
         manager: NTManager,
         output_dir: str,
         prefixes: list[str] | None,
-        duration: float | None = None,
+        *,
+        recording_id: str,
         sample_interval: float | None = None,
         change_only: float | None = None,
         max_capture_rows: int | None = None,
-        recording_id: str | None = None,
         topics: list[str] | None = None,
         regex: str | None = None,
         wildcard: str | None = None,
         label: str | None = None,
-        max_bytes: int | None = DEFAULT_MAX_BYTES,
+        max_bytes: int = DEFAULT_MAX_BYTES,
     ) -> None:
+        if not recording_id:
+            raise ValueError("recording_id is required")
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError("max_bytes must be a positive integer")
         self.manager = manager
         self.output_dir = output_dir
         self.selector = TopicSelector(prefixes, topics, regex, wildcard)
@@ -63,7 +67,6 @@ class Recorder:
         self.selected_topics = sorted(self.selector.topics)
         self.regex = regex
         self.wildcard = wildcard
-        self.duration = duration
         self.stop_event = asyncio.Event()
         self._decimator = StreamDecimator(
             sample_interval=sample_interval, change_only=change_only
@@ -90,26 +93,13 @@ class Recorder:
     async def run(self) -> str:
         """Subscribe, write events to NDJSON, return the output file path."""
         os.makedirs(self.output_dir, exist_ok=True)
-        filename = self.recording_id or datetime.datetime.now(
-            datetime.timezone.utc
-        ).strftime("nt-record-%Y-%m-%dT%H%M%SZ.ndjson")
-        path = os.path.join(self.output_dir, filename)
+        path = os.path.join(self.output_dir, self.recording_id)
         started_monotonic: float | None = None
         try:
             with open(path, "wb") as file:
                 self.capture_started_at = time.time()
                 started_monotonic = time.monotonic()
-                if self.duration is not None:
-                    # asyncio.timeout fires at the generator's await point even
-                    # when no events are flowing (bare time.monotonic checks
-                    # inside the async for never regain control between events).
-                    try:
-                        async with asyncio.timeout(self.duration):
-                            await self._consume(file)
-                    except TimeoutError:
-                        pass
-                else:
-                    await self._run_until_stop(file)
+                await self._run_until_stop(file)
         finally:
             if started_monotonic is not None:
                 ended_monotonic = time.monotonic()
@@ -198,7 +188,7 @@ class Recorder:
         if immediate:
             event["immediate"] = True
         line = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
-        if self.max_bytes is not None and self.bytes_written + len(line) > self.max_bytes:
+        if self.bytes_written + len(line) > self.max_bytes:
             self.stop_reason = "max_bytes"
             self.truncated = True
             return False
@@ -220,28 +210,8 @@ class Recorder:
         return not self.truncated
 
 
-# Offline reader API. Synchronous NDJSON readers with no live NT connection.
+# Internal synchronous NDJSON readers. MCP resolves the recording ID first.
 # Never call these on a file that an active Recorder is still writing.
-
-
-def _resolve_recording(
-    recording_id: str | None,
-    output_dir: str,
-) -> str | None:
-    """Return the path to the recording to read, or ``None`` if none exists.
-
-    If ``recording_id`` is given, return ``output_dir / recording_id`` when
-    that file exists, else ``None``. If ``recording_id`` is ``None``, return
-    the path to the most recent ``.ndjson`` file in ``output_dir`` (or
-    ``None`` if the directory is missing or empty).
-    """
-    if recording_id is not None:
-        path = os.path.join(output_dir, recording_id)
-        return path if os.path.isfile(path) else None
-    recordings = list_recordings(output_dir)
-    if not recordings:
-        return None
-    return recordings[0]["path"]
 
 
 def _iter_events(path: str) -> Iterator[dict]:
@@ -389,26 +359,6 @@ def list_recordings(output_dir: str = "./recordings") -> list[dict]:
     return entries
 
 
-def _default_basis(path: str | None) -> str:
-    metadata = _read_capture_metadata(path) if path else None
-    if (metadata and metadata.get("capture_started_at") is not None
-            and "capture_time" in (metadata.get("event_time_fields") or ())):
-        return "capture"
-    return "event"
-
-
-def _reader_basis(path: str | None, basis: str | None, window: dict | None) -> str:
-    """Keep supplied bounds and sample timestamps in the same clock domain."""
-    if window is not None and "basis" in window:
-        if basis is not None and basis != window["basis"]:
-            raise ValueError("time_basis conflicts with the supplied window")
-        basis = window["basis"]
-    if basis is None:
-        return _default_basis(path)
-    _validate_time_basis(basis)
-    return basis
-
-
 def _sample(event: dict, timestamp: float) -> dict:
     sample = {"time": timestamp, "value": event.get("value")}
     if event.get("immediate"):
@@ -416,22 +366,29 @@ def _sample(event: dict, timestamp: float) -> dict:
     return sample
 
 
-def _require_capture_metadata(path: str) -> dict[str, Any]:
-    """Return capture metadata, refusing files without per-event capture times."""
-    metadata = _read_capture_metadata(path)
+def _resolve_basis(requested: str | None, metadata: dict[str, Any] | None) -> str:
+    """Default to the capture clock only when the sidecar supports it."""
+    if requested is not None:
+        _validate_time_basis(requested)
+        if requested == "event":
+            return requested
     if metadata is None or metadata.get("capture_started_at") is None:
+        if requested is None:
+            return "event"
         raise ValueError(
             "time_basis='capture' requires recording capture metadata "
             "(the .meta.json sidecar with capture_started_at); legacy "
             "recordings support only time_basis='event'"
         )
     if "capture_time" not in (metadata.get("event_time_fields") or ()):
+        if requested is None:
+            return "event"
         raise ValueError(
             "time_basis='capture' requires per-event capture_time; this "
             "recording has only NT event timestamps, so use "
             "time_basis='event'"
         )
-    return metadata
+    return "capture"
 
 
 def _parse_time_bound(
@@ -493,31 +450,6 @@ def _parse_time_bound(
     return number
 
 
-def _apply_time_filter(
-    path: str,
-    start: float | str | None,
-    end: float | str | None,
-    last_seconds: float | None,
-    time_basis: str = "event",
-) -> tuple[float | None, float | None]:
-    """Resolve relative/ISO bounds and ``last_seconds`` into absolute bounds."""
-    _validate_time_basis(time_basis)
-    capture_started_at = None
-    if time_basis == "capture":
-        capture_started_at = float(
-            _require_capture_metadata(path)["capture_started_at"]
-        )
-    resolved_start = _parse_time_bound(start, time_basis, capture_started_at)
-    resolved_end = _parse_time_bound(end, time_basis, capture_started_at)
-    if last_seconds is not None:
-        bounds = _time_bounds(path, time_basis)
-        if bounds is not None:
-            computed_start = bounds[1] - last_seconds
-            if resolved_start is None or computed_start > resolved_start:
-                resolved_start = computed_start
-    return resolved_start, resolved_end
-
-
 def _build_window(
     time_basis: str,
     start: float | None,
@@ -551,32 +483,21 @@ def _build_window(
     }
 
 
-def _empty_window(
-    time_basis: str,
-    start: float | str | None,
-    end: float | str | None,
+def describe_window(
+    recording_id: str,
+    output_dir: str = "./recordings",
+    start: float | str | None = None,
+    end: float | str | None = None,
+    last_seconds: float | None = None,
+    time_basis: str | None = None,
 ) -> dict[str, Any]:
-    """Return a window envelope for a missing or empty recording."""
-    _validate_time_basis(time_basis)
-    return _build_window(time_basis, None, None, None, None) | {
-        "start": start,
-        "end": end,
-    }
-
-
-def _resolve_window(
-    path: str,
-    start: float | str | None,
-    end: float | str | None,
-    last_seconds: float | None,
-    time_basis: str,
-) -> tuple[float | None, float | None, dict[str, Any]]:
     """Resolve bounds and describe the window with a single event scan."""
-    _validate_time_basis(time_basis)
+    path = os.path.join(output_dir, recording_id)
     metadata = _read_capture_metadata(path)
+    time_basis = _resolve_basis(time_basis, metadata)
     capture_started_at = None
     if time_basis == "capture":
-        metadata = _require_capture_metadata(path)
+        assert metadata is not None
         capture_started_at = float(metadata["capture_started_at"])
     resolved_start = _parse_time_bound(start, time_basis, capture_started_at)
     resolved_end = _parse_time_bound(end, time_basis, capture_started_at)
@@ -585,39 +506,17 @@ def _resolve_window(
         computed_start = bounds[1] - last_seconds
         if resolved_start is None or computed_start > resolved_start:
             resolved_start = computed_start
-    return (
-        resolved_start,
-        resolved_end,
-        _build_window(time_basis, resolved_start, resolved_end, bounds, metadata),
-    )
+    return _build_window(time_basis, resolved_start, resolved_end, bounds, metadata)
 
 
-def describe_window(
-    recording_id: str | None = None,
-    output_dir: str = "./recordings",
-    start: float | str | None = None,
-    end: float | str | None = None,
-    last_seconds: float | None = None,
-    time_basis: str | None = None,
+def _reader_result(
+    topics: dict[str, list[dict[str, Any]]], total_rows: int, window: dict[str, Any]
 ) -> dict[str, Any]:
-    """Return the resolved query window for a recording.
-
-    Missing files return a window description with ``start``/``end`` as
-    given and ``data_start``/``data_end`` null.
-    """
-    path = _resolve_recording(recording_id, output_dir)
-    if time_basis is None:
-        time_basis = _default_basis(path)
-    if path is None:
-        return _empty_window(time_basis, start, end)
-    _, _, window = _resolve_window(path, start, end, last_seconds, time_basis)
-    return window
-
-
-def _meta_result(payload: Any, key: str, rows: int, total_rows: int) -> dict[str, Any]:
-    """Wrap a reader payload with visible-truncation metadata."""
+    """Count retained rows against all matching samples or windows."""
+    rows = sum(len(items) for items in topics.values())
     return {
-        key: payload,
+        "topics": topics,
+        "window": window,
         "rows": rows,
         "total_rows": total_rows,
         "truncated": total_rows > rows,
@@ -625,7 +524,7 @@ def _meta_result(payload: Any, key: str, rows: int, total_rows: int) -> dict[str
 
 
 def get_recording_info(
-    recording_id: str | None = None,
+    recording_id: str,
     output_dir: str = "./recordings",
     prefix: str | None = None,
     regex: str | None = None,
@@ -656,14 +555,11 @@ def get_recording_info(
     selector = TopicSelector(
         [prefix] if prefix is not None else None, regex=regex, wildcard=wildcard
     )
-    path = _resolve_recording(recording_id, output_dir)
-    if path is None:
+    path = os.path.join(output_dir, recording_id)
+    if not os.path.isfile(path):
         return {"error": "no recording found"}
-    if time_basis is None:
-        time_basis = _default_basis(path)
-    _validate_time_basis(time_basis)
-    if time_basis == "capture":
-        _require_capture_metadata(path)
+    metadata = _read_capture_metadata(path)
+    time_basis = _resolve_basis(time_basis, metadata)
     activity_end = None
     min_time = None
     max_time = None
@@ -693,7 +589,6 @@ def get_recording_info(
     event_span = max_time - min_time if min_time is not None else 0.0
     matching_topics = sorted(topic for topic in topics if selector.matches(topic))
     stat = os.stat(path)
-    metadata = _read_capture_metadata(path)
     capture_duration = (
         metadata.get("capture_duration_seconds") if metadata is not None else None
     )
@@ -774,54 +669,12 @@ def _activity_from_times(
     }
 
 
-def get_windows(
-    prefixes: list[str] | None = None,
-    recording_id: str | None = None,
-    output_dir: str = "./recordings",
-    start: float | str | None = None,
-    end: float | str | None = None,
-    last_seconds: float | None = None,
-    limit: int | None = None,
-    topics: list[str] | None = None,
-    regex: str | None = None,
-    wildcard: str | None = None,
-    gap_seconds: float = 1.0,
-    time_basis: str | None = None,
-    return_meta: bool = False,
-    window: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Group each matching topic's events into contiguous activity windows.
-
-    Splits a topic into a new window whenever consecutive events sit more than
-    ``gap_seconds`` apart. ``limit`` caps windows per topic. With
-    ``return_meta=True``, returns ``rows``, pre-limit ``total_rows``,
-    ``truncated``, and ``window``.
-    """
-    if gap_seconds <= 0:
-        raise ValueError("gap_seconds must be greater than 0")
-    selector = TopicSelector(prefixes, topics, regex, wildcard)
-    if selector.empty:
-        raise ValueError("at least one topic selector is required")
-    path = _resolve_recording(recording_id, output_dir)
-    time_basis = _reader_basis(path, time_basis, window)
-    if path is None:
-        if not return_meta:
-            return {}
-        result = _meta_result({}, "topics", 0, 0)
-        result["window"] = window or _empty_window(time_basis, start, end)
-        return result
-    if window is not None:
-        start, end = window.get("start"), window.get("end")
-    elif return_meta:
-        start, end, window = _resolve_window(
-            path, start, end, last_seconds, time_basis
-        )
-    else:
-        start, end = _apply_time_filter(
-            path, start, end, last_seconds, time_basis
-        )
-    times: dict[str, list[float]] = {}
-    for t, event in _iter_timed_events(path, time_basis):
+def _matching_events(
+    path: str, selector: TopicSelector, window: dict[str, Any]
+) -> Iterator[tuple[str, float, dict]]:
+    """Yield selected events on the resolved clock in [start, end)."""
+    start, end = window["start"], window["end"]
+    for t, event in _iter_timed_events(path, window["basis"]):
         topic = event.get("topic")
         if not isinstance(topic, str) or not selector.matches(topic):
             continue
@@ -829,9 +682,26 @@ def get_windows(
             continue
         if end is not None and t >= end:
             continue
-        if t <= 0:
-            continue
-        times.setdefault(topic, []).append(t)
+        yield topic, t, event
+
+
+def get_windows(
+    *,
+    recording_id: str,
+    output_dir: str,
+    selector: TopicSelector,
+    window: dict[str, Any],
+    limit: int | None = None,
+    gap_seconds: float = 1.0,
+) -> dict[str, Any]:
+    """Split on gaps above the threshold and count windows before clipping."""
+    if gap_seconds <= 0:
+        raise ValueError("gap_seconds must be greater than 0")
+    path = os.path.join(output_dir, recording_id)
+    times: dict[str, list[float]] = {}
+    for topic, t, _ in _matching_events(path, selector, window):
+        if t > 0:
+            times.setdefault(topic, []).append(t)
 
     out: dict[str, list[dict[str, Any]]] = {}
     total_windows = 0
@@ -854,12 +724,7 @@ def get_windows(
         if limit is not None:
             windows = windows[:limit]
         out[topic] = windows
-    if return_meta:
-        rows = sum(len(items) for items in out.values())
-        result = _meta_result(out, "topics", rows, total_windows)
-        result["window"] = window
-        return result
-    return out
+    return _reader_result(out, total_windows, window)
 
 
 def _window(start: float, end: float, samples: int) -> dict[str, Any]:
@@ -875,100 +740,26 @@ def _window(start: float, end: float, samples: int) -> dict[str, Any]:
 
 
 def subscribe_offline(
-    prefixes: list[str] | None = None,
-    recording_id: str | None = None,
-    output_dir: str = "./recordings",
-    start: float | str | None = None,
-    end: float | str | None = None,
-    last_seconds: float | None = None,
+    *,
+    recording_id: str,
+    output_dir: str,
+    selector: TopicSelector,
+    window: dict[str, Any],
     limit: int | None = None,
     sample_interval: float | None = None,
-    format: str = "samples",
-    return_meta: bool = False,
-    topics: list[str] | None = None,
-    regex: str | None = None,
-    wildcard: str | None = None,
-    time_basis: str | None = None,
-    window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return matching events or summaries per topic from a closed recording.
-
-    Returns ``{topic: [{"time": float, "value": jsonable}, ...] | summary}``.
-    Prefix and exact-topic lists are ORed internally; different selector
-    kinds are ANDed. At least one selector kind is required.
-    ``start`` is inclusive, ``end`` is exclusive. ``last_seconds`` selects
-    the most recent N seconds. If ``limit`` is given, it is applied per-topic
-    after decimation (each topic gets at most ``limit`` retained entries).
-    ``sample_interval`` spaces retained events per topic.
-    ``format="summary"`` summarizes retained events. A missing file
-    returns ``{}``. Malformed lines are skipped with a warning to stderr.
-
-    Defaults to the window clock or capture when available, otherwise event.
-    ``time_basis="capture"`` uses each event's wall-clock ``capture_time``
-    and accepts ISO-8601 or ``+seconds`` bounds relative to capture start;
-    legacy recordings without capture timestamps are refused.
-
-    ``window`` may carry an already-resolved window (as returned by
-    ``describe_window``); when supplied, its absolute ``start``/``end`` are
-    reused and no extra bounds scan is performed.
-
-    With ``return_meta=True`` the return value is
-    ``{"topics": {topic: [...] | summary}, "rows": int, "total_rows": int,
-    "truncated": bool, "window": {...}}`` instead: ``rows`` is the number of
-    entries actually returned, ``total_rows`` counts ALL matching events
-    (counted even past the ``limit`` clip), and ``truncated`` is
-    ``total_rows > rows``.
-
-    Note: do not call on a recording currently being written.
-    """
-    selector = TopicSelector(prefixes, topics, regex, wildcard)
-    if selector.empty:
-        raise ValueError("at least one topic selector is required")
-    path = _resolve_recording(recording_id, output_dir)
-    time_basis = _reader_basis(path, time_basis, window)
-    if path is None:
-        if not return_meta:
-            return {}
-        result = _meta_result({}, "topics", 0, 0)
-        result["window"] = window or _empty_window(time_basis, start, end)
-        return result
-    if window is not None:
-        start, end = window.get("start"), window.get("end")
-    elif return_meta:
-        start, end, window = _resolve_window(
-            path, start, end, last_seconds, time_basis
-        )
-    else:
-        start, end = _apply_time_filter(
-            path, start, end, last_seconds, time_basis
-        )
+    """Count all matching samples, then decimate before applying per-topic limits."""
+    path = os.path.join(output_dir, recording_id)
     out: dict[str, list[dict]] = {}
     total_rows = 0
     decimator = StreamDecimator(
         sample_interval=sample_interval if sample_interval and sample_interval > 0 else None
     )
-    for t, event in _iter_timed_events(path, time_basis):
-        topic = event.get("topic")
-        if not isinstance(topic, str):
-            continue
-        if not selector.matches(topic):
-            continue
-        if start is not None and t < start:
-            continue
-        if end is not None and t >= end:
-            continue
+    for topic, t, event in _matching_events(path, selector, window):
         total_rows += 1
         if not decimator.keep(topic, event.get("value"), t):
             continue
         if limit is not None and len(out.get(topic, ())) >= limit:
             continue
         out.setdefault(topic, []).append(_sample(event, t))
-    rows = sum(len(samples) for samples in out.values())
-    if format == "summary":
-        out = {topic: summarize(samples) for topic, samples in out.items()}
-    if return_meta:
-        key = "summary" if format == "summary" else "topics"
-        result = _meta_result(out, key, rows, total_rows)
-        result["window"] = window
-        return result
-    return out
+    return _reader_result(out, total_rows, window)

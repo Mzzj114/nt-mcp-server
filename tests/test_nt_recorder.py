@@ -1,8 +1,7 @@
 """Loopback NT4 integration tests for :mod:`nt_recorder`.
 
-Exercises the ``Recorder`` writer and the synchronous offline reader API
-(``list_recordings``,
-``subscribe_offline``) against the same in-process NT4 loopback fixture
+Exercises capture, discovery, time resolution, samples, windows and MCP
+summaries against the same in-process NT4 loopback fixture
 used by ``tests/test_nt_manager.py``. The fixture code is duplicated
 here on purpose — pytest fixtures do not share across modules without a
 ``conftest.py``, and the project deliberately has none.
@@ -20,10 +19,12 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 import ntcore
 import pytest
 
-from nt_mcp_server import nt_recorder
+from nt_mcp_server import nt_query_recording, nt_recorder
 from nt_mcp_server.nt_manager import NTManager
+from nt_mcp_server.nt_types import TopicSelector
 
 PORT = 5810
+FIXTURE_ID = "fixture.ndjson"
 
 # (topic name, entry setter, value) published by the server fixture.
 FIXTURE_TOPICS: list[tuple[str, str, object]] = [
@@ -84,15 +85,52 @@ async def manager(nt_server: ntcore.NetworkTableInstance) -> AsyncIterator[NTMan
     mgr.disconnect()
 
 
+async def _capture(manager, directory, prefixes=None, **options):
+    recorder = nt_recorder.Recorder(
+        manager, str(directory), prefixes or ["/SmartDashboard/"],
+        recording_id=FIXTURE_ID, **options,
+    )
+    timer = asyncio.get_running_loop().call_later(1.0, recorder.stop_event.set)
+    try:
+        await asyncio.wait_for(recorder.run(), timeout=5)
+    finally:
+        timer.cancel()
+    return recorder
+
+
+def _read(
+    reader, *, output_dir, recording_id=FIXTURE_ID, bounds=None,
+    prefixes=None, topics=None, regex=None, wildcard=None, **options,
+):
+    window = nt_recorder.describe_window(recording_id, output_dir, **(bounds or {}))
+    return reader(
+        recording_id=recording_id, output_dir=output_dir, window=window,
+        selector=TopicSelector(prefixes, topics, regex, wildcard), **options,
+    )
+
+
+def _samples(prefixes=None, **options):
+    return _read(nt_recorder.subscribe_offline, prefixes=prefixes, **options)
+
+
+@pytest.mark.anyio
+async def test_quiet_capture_stops_and_writes_sidecar(manager, tmp_path):
+    recorder = await _capture(manager, tmp_path, ["/unpublished/"])
+    assert recorder.rows == recorder.bytes_written == 0
+    assert (tmp_path / FIXTURE_ID).read_bytes() == b""
+    metadata = json.loads((tmp_path / "fixture.meta.json").read_text())
+    assert metadata["recording_id"] == FIXTURE_ID
+    assert metadata["rows"] == 0
+    assert metadata["truncated"] is False
+
+
 @pytest.mark.anyio
 async def test_recorder_writes_fixture_topics(
     manager: NTManager, tmp_path
 ) -> None:
     """Recorder.run() writes an .ndjson file with every fixture topic."""
-    recorder = nt_recorder.Recorder(
-        manager, output_dir=str(tmp_path), prefixes=["/SmartDashboard/"], duration=1.0
-    )
-    path = await recorder.run()
+    recorder = await _capture(manager, tmp_path)
+    path = str(tmp_path / recorder.recording_id)
     assert path.endswith(".ndjson")
     assert os.path.isfile(path)
     topics_seen: set[str] = set()
@@ -114,45 +152,20 @@ async def test_recorder_writes_fixture_topics(
 async def test_reader_subscribe_offline(
     manager: NTManager, tmp_path
 ) -> None:
-    """subscribe_offline buckets events by topic; miss prefix returns {}."""
-    recorder = nt_recorder.Recorder(
-        manager, output_dir=str(tmp_path), prefixes=["/SmartDashboard/"], duration=1.0
-    )
-    await recorder.run()
-    result = nt_recorder.subscribe_offline(
+    """Samples are grouped by topic, with an empty map for no matches."""
+    await _capture(manager, tmp_path)
+    result = _samples(
         ["/SmartDashboard/"], output_dir=str(tmp_path)
     )
-    assert isinstance(result, dict)
+    assert result["rows"] >= len(FIXTURE_NAMES)
     for name in FIXTURE_NAMES:
-        assert name in result, f"missing topic {name}"
-        for entry in result[name]:
+        assert name in result["topics"], f"missing topic {name}"
+        for entry in result["topics"][name]:
             assert sorted(entry) == ["immediate", "time", "value"]
             assert isinstance(entry["time"], float)
-    assert (
-        nt_recorder.subscribe_offline(
-            ["/does/not/exist/"], output_dir=str(tmp_path)
-        )
-        == {}
-    )
-
-
-@pytest.mark.anyio
-async def test_reader_subscribe_offline_summary(
-    manager: NTManager, tmp_path
-) -> None:
-    """subscribe_offline with format=summary returns per-topic summaries."""
-    recorder = nt_recorder.Recorder(
-        manager, output_dir=str(tmp_path), prefixes=["/SmartDashboard/"], duration=1.0
-    )
-    await recorder.run()
-    result = nt_recorder.subscribe_offline(
-        ["/SmartDashboard/"], output_dir=str(tmp_path), format="summary"
-    )
-    assert isinstance(result, dict)
-    summary = result["/SmartDashboard/test_num"]
-    assert summary["count"] >= 1
-    assert summary["last_value"] == 42.0
-    assert "min" in summary
+    empty = _samples(["/does/not/exist/"], output_dir=str(tmp_path))
+    assert empty["topics"] == {}
+    assert empty["rows"] == empty["total_rows"] == 0
 
 
 @pytest.mark.anyio
@@ -160,34 +173,29 @@ async def test_reader_subscribe_offline_rich_topic_selectors(
     manager: NTManager, tmp_path
 ) -> None:
     """Offline reader combines exact, regex, and wildcard selectors."""
-    recorder = nt_recorder.Recorder(
-        manager, output_dir=str(tmp_path), prefixes=["/SmartDashboard/"], duration=1.0
-    )
-    await recorder.run()
+    await _capture(manager, tmp_path)
 
-    exact = nt_recorder.subscribe_offline(
+    exact = _samples(
         topics=["/SmartDashboard/test_num"], output_dir=str(tmp_path)
     )
-    assert set(exact) == {"/SmartDashboard/test_num"}
+    assert set(exact["topics"]) == {"/SmartDashboard/test_num"}
 
-    combined = nt_recorder.subscribe_offline(
+    combined = _samples(
         prefixes=["/SmartDashboard/"],
         regex=r"test_(num|str)$",
         wildcard="*/test_*",
         output_dir=str(tmp_path),
     )
-    assert set(combined) == {
+    assert set(combined["topics"]) == {
         "/SmartDashboard/test_num",
         "/SmartDashboard/test_str",
     }
 
 
-def test_reader_subscribe_offline_requires_valid_selector(tmp_path) -> None:
-    """Offline reader rejects missing and malformed selector definitions."""
-    with pytest.raises(ValueError, match="at least one topic selector"):
-        nt_recorder.subscribe_offline(output_dir=str(tmp_path))
-    with pytest.raises(ValueError, match="invalid topic regex"):
-        nt_recorder.subscribe_offline(regex="[", output_dir=str(tmp_path))
+def test_query_requires_valid_selector(tmp_path) -> None:
+    """MCP rejects missing and malformed selectors before opening a file."""
+    assert "at least one topic selector" in nt_query_recording(output_dir=str(tmp_path))["error"]
+    assert "invalid topic regex" in nt_query_recording(regex="[", output_dir=str(tmp_path))["error"]
 
 
 @pytest.mark.anyio
@@ -195,11 +203,8 @@ async def test_reader_get_recording_info(
     manager: NTManager, tmp_path
 ) -> None:
     """get_recording_info separates capture time from NT event time."""
-    recorder = nt_recorder.Recorder(
-        manager, output_dir=str(tmp_path), prefixes=["/SmartDashboard/"], duration=1.0
-    )
-    await recorder.run()
-    info = nt_recorder.get_recording_info(output_dir=str(tmp_path))
+    await _capture(manager, tmp_path)
+    info = nt_recorder.get_recording_info(FIXTURE_ID, output_dir=str(tmp_path))
     assert "error" not in info
     assert info["total_samples"] >= len(FIXTURE_NAMES)
     assert info["topic_count"] >= len(FIXTURE_NAMES)
@@ -294,12 +299,14 @@ def test_reader_activity_is_opt_in_and_bounded(tmp_path) -> None:
 def test_reader_windows_split_on_quiet_gap(tmp_path) -> None:
     """Windows group contiguous events and split on gaps above the threshold."""
     recording_id = _write_activity_recording(tmp_path)
-    windows = nt_recorder.get_windows(
+    result = _read(
+        nt_recorder.get_windows,
         prefixes=["/drive/"],
         recording_id=recording_id,
         output_dir=str(tmp_path),
         gap_seconds=2.0,
     )
+    windows = result["topics"]
     assert [window["samples"] for window in windows["/drive/x"]] == [3, 2]
     assert windows["/drive/x"][0]["start"] == 1000.0
     assert windows["/drive/x"][0]["end"] == 1002.0
@@ -313,30 +320,31 @@ def test_reader_windows_split_on_quiet_gap(tmp_path) -> None:
 def test_reader_windows_respects_time_filter_and_limit(tmp_path) -> None:
     """Window queries apply the time window and per-topic window cap."""
     recording_id = _write_activity_recording(tmp_path)
-    windows = nt_recorder.get_windows(
+    result = _read(
+        nt_recorder.get_windows,
         prefixes=["/drive/x"],
         recording_id=recording_id,
         output_dir=str(tmp_path),
-        start=1001.0,
-        end=1011.0,
+        bounds={"start": 1001.0, "end": 1011.0},
         gap_seconds=2.0,
         limit=1,
     )
+    windows = result["topics"]
     assert len(windows["/drive/x"]) == 1
     assert windows["/drive/x"][0]["start"] == 1001.0
     assert windows["/drive/x"][0]["end"] == 1002.0
 
 
-def test_reader_windows_return_meta_reports_pre_limit_total(tmp_path) -> None:
+def test_reader_windows_reports_pre_limit_total(tmp_path) -> None:
     """Per-topic window clipping is visible through total_rows/truncated."""
     recording_id = _write_activity_recording(tmp_path)
-    result = nt_recorder.get_windows(
+    result = _read(
+        nt_recorder.get_windows,
         prefixes=["/drive/"],
         recording_id=recording_id,
         output_dir=str(tmp_path),
         gap_seconds=2.0,
         limit=1,
-        return_meta=True,
     )
     assert result["rows"] == 2
     assert result["total_rows"] == 4
@@ -345,12 +353,18 @@ def test_reader_windows_return_meta_reports_pre_limit_total(tmp_path) -> None:
     assert result["window"]["basis"] == "event"
 
 
-def test_recorder_can_run_without_byte_cap(tmp_path):
-    recorder = nt_recorder.Recorder(NTManager(), str(tmp_path), ["/"], max_bytes=None)
-    output = io.BytesIO()
-    assert recorder._write_filtered(output, "/x", "reading", 1.0, False)
-    assert recorder.stop_reason is None
-    assert recorder.bytes_written == len(output.getvalue())
+@pytest.mark.parametrize("cap", [None, 0, -1, 1.5, True])
+def test_recorder_requires_positive_byte_cap(tmp_path, cap):
+    with pytest.raises(ValueError, match="max_bytes"):
+        nt_recorder.Recorder(
+            NTManager(), str(tmp_path), ["/"], recording_id=FIXTURE_ID, max_bytes=cap
+        )
+
+
+@pytest.mark.parametrize("recording_id", [None, ""])
+def test_recorder_rejects_missing_filename(tmp_path, recording_id):
+    with pytest.raises(ValueError, match="recording_id"):
+        nt_recorder.Recorder(NTManager(), str(tmp_path), ["/"], recording_id=recording_id)
 
 
 def test_byte_limit_keeps_exact_complete_line(tmp_path, monkeypatch):
@@ -358,7 +372,9 @@ def test_byte_limit_keeps_exact_complete_line(tmp_path, monkeypatch):
     event = {"time": 1.0, "topic": "/x", "value": "µ", "capture_time": 42.5, "immediate": True}
     expected = (json.dumps(event, ensure_ascii=False) + "\n").encode()
     for limit in (len(expected), len(expected) - 1):
-        recorder = nt_recorder.Recorder(NTManager(), str(tmp_path), ["/"], max_bytes=limit)
+        recorder = nt_recorder.Recorder(
+            NTManager(), str(tmp_path), ["/"], recording_id=FIXTURE_ID, max_bytes=limit
+        )
         output = io.BytesIO()
         assert not recorder._write_filtered(output, "/x", "µ", 1.0, True)
         assert output.getvalue() == (expected if limit == len(expected) else b"")
@@ -373,14 +389,20 @@ def test_byte_limit_keeps_exact_complete_line(tmp_path, monkeypatch):
 @pytest.mark.parametrize("basis", [None, "capture", "event"])
 def test_reader_uses_capture_default_and_window_clock(tmp_path, reader, basis):
     args = dict(recording_id=_write_capture_recording(tmp_path), output_dir=str(tmp_path))
-    if basis:
-        start = 5000 if basis == "event" else 1000
-        args["window"] = nt_recorder.describe_window(
-            **args, time_basis=basis, start=start, end=start + 2
-        )
-    result = reader(topics=["/x"], return_meta=True, **args)
+    start = 5000 if basis == "event" else 1000
+    window = nt_recorder.describe_window(
+        **args, time_basis=basis, start=start, end=start + 1
+    )
+    result = reader(selector=TopicSelector(topics=["/x"]), window=window, **args)
+    assert result["window"] == window
     assert result["window"]["basis"] == (basis or "capture")
-    assert result["rows"] > 0
+    assert result["rows"] == result["total_rows"] == 1
+    row = result["topics"]["/x"][0]
+    if reader is nt_recorder.get_windows:
+        assert row["start"] == row["end"] == start
+        assert row["samples"] == 1
+    else:
+        assert row == {"time": start, "value": 1}
 
 
 def test_snapshot_activity_and_replay(tmp_path):
@@ -396,13 +418,13 @@ def test_snapshot_activity_and_replay(tmp_path):
     assert info["activity"]["/x"]["span_seconds"] == 3
     assert info["event_span_seconds"] == 4
     args = dict(topics=["/old"], recording_id=name, output_dir=str(tmp_path))
-    samples = nt_recorder.subscribe_offline(**args)["/old"]
+    samples = _samples(**args)["topics"]["/old"]
     assert samples[0]["immediate"] and samples[0]["value"] is None
     path.with_suffix(".meta.json").unlink()
     path.write_text('{"time": 42, "topic": "/old", "value": null}')
     info = nt_recorder.get_recording_info(name, str(tmp_path), include_activity=True)
     assert info["time_basis"] == "event"
-    assert nt_recorder.subscribe_offline(**args)["/old"] == [
+    assert _samples(**args)["topics"]["/old"] == [
         {"time": 42, "value": None}
     ]
 
@@ -435,16 +457,16 @@ def _write_capture_recording(tmp_path) -> str:
     return recording.name
 
 
-def test_reader_summary_reports_rate_gaps_and_std(tmp_path) -> None:
+def test_query_summary_reports_rate_gaps_and_std(tmp_path) -> None:
     """Summary statistics expose timing, effective rate and population std."""
     recording_id = _write_activity_recording(tmp_path)
-    result = nt_recorder.subscribe_offline(
+    result = nt_query_recording(
         topics=["/drive/x"],
         recording_id=recording_id,
         output_dir=str(tmp_path),
-        format="summary",
+        output="summary",
     )
-    summary = result["/drive/x"]
+    summary = result["topics"]["/drive/x"]
     assert summary["count"] == 5
     assert summary["first_time"] == 1000.0
     assert summary["min_time"] == 1000.0
@@ -459,14 +481,11 @@ def test_reader_summary_reports_rate_gaps_and_std(tmp_path) -> None:
 def test_reader_capture_basis_relative_and_iso_bounds(tmp_path) -> None:
     """Capture-basis queries accept '+seconds' and ISO-8601 bounds."""
     recording_id = _write_capture_recording(tmp_path)
-    relative = nt_recorder.subscribe_offline(
+    relative = _samples(
         topics=["/x"],
         recording_id=recording_id,
         output_dir=str(tmp_path),
-        start="+1.0",
-        end="+3.5",
-        time_basis="capture",
-        return_meta=True,
+        bounds={"start": "+1.0", "end": "+3.5", "time_basis": "capture"},
     )
     assert [entry["value"] for entry in relative["topics"]["/x"]] == [1, 2]
     assert relative["window"]["basis"] == "capture"
@@ -475,27 +494,27 @@ def test_reader_capture_basis_relative_and_iso_bounds(tmp_path) -> None:
     assert relative["window"]["start_iso"] is not None
     assert relative["window"]["capture_started_at"] == 999.0
 
-    iso = nt_recorder.subscribe_offline(
+    iso = _samples(
         topics=["/x"],
         recording_id=recording_id,
         output_dir=str(tmp_path),
-        start="1970-01-01T00:16:40Z",
-        end="1970-01-01T00:16:42Z",
-        time_basis="capture",
+        bounds={
+            "start": "1970-01-01T00:16:40Z",
+            "end": "1970-01-01T00:16:42Z",
+            "time_basis": "capture",
+        },
     )
-    assert [entry["value"] for entry in iso["/x"]] == [1, 2]
+    assert [entry["value"] for entry in iso["topics"]["/x"]] == [1, 2]
 
 
 def test_reader_capture_basis_last_seconds_uses_capture_clock(tmp_path) -> None:
     """last_seconds measures from the latest capture_time, not the NT clock."""
     recording_id = _write_capture_recording(tmp_path)
-    recent = nt_recorder.subscribe_offline(
+    recent = _samples(
         topics=["/x"],
         recording_id=recording_id,
         output_dir=str(tmp_path),
-        last_seconds=1.5,
-        time_basis="capture",
-        return_meta=True,
+        bounds={"last_seconds": 1.5, "time_basis": "capture"},
     )
     assert [entry["value"] for entry in recent["topics"]["/x"]] == [3]
     assert recent["window"]["start"] == pytest.approx(1002.5)
@@ -505,8 +524,7 @@ def test_reader_capture_basis_requires_metadata(tmp_path) -> None:
     """Legacy files without capture timestamps refuse the capture clock."""
     recording_id = _write_synthetic_recording(tmp_path, "/x", 3)
     with pytest.raises(ValueError, match="requires recording capture metadata"):
-        nt_recorder.subscribe_offline(
-            topics=["/x"],
+        nt_recorder.describe_window(
             recording_id=recording_id,
             output_dir=str(tmp_path),
             time_basis="capture",
@@ -529,8 +547,7 @@ def test_reader_capture_basis_rejects_sidecar_without_event_times(tmp_path) -> N
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="per-event capture_time"):
-        nt_recorder.subscribe_offline(
-            topics=["/x"],
+        nt_recorder.describe_window(
             recording_id=recording.name,
             output_dir=str(tmp_path),
             time_basis="capture",
@@ -559,12 +576,11 @@ def test_reader_capture_basis_skips_events_without_capture_time(tmp_path) -> Non
         ),
         encoding="utf-8",
     )
-    result = nt_recorder.subscribe_offline(
+    result = _samples(
         topics=["/x"],
         recording_id=recording.name,
         output_dir=str(tmp_path),
-        time_basis="capture",
-        return_meta=True,
+        bounds={"time_basis": "capture"},
     )
     assert [entry["value"] for entry in result["topics"]["/x"]] == [1, 3]
     assert result["total_rows"] == 2
@@ -575,14 +591,11 @@ def test_reader_capture_basis_skips_events_without_capture_time(tmp_path) -> Non
 def test_reader_accepts_numeric_string_bounds(tmp_path) -> None:
     """Numeric strings coerce instead of failing ISO parsing."""
     recording_id = _write_capture_recording(tmp_path)
-    result = nt_recorder.subscribe_offline(
+    result = _samples(
         topics=["/x"],
         recording_id=recording_id,
         output_dir=str(tmp_path),
-        start="1000.5",
-        end="1003.5",
-        time_basis="capture",
-        return_meta=True,
+        bounds={"start": "1000.5", "end": "1003.5", "time_basis": "capture"},
     )
     assert [entry["value"] for entry in result["topics"]["/x"]] == [2]
     assert result["window"]["start"] == 1000.5
@@ -593,8 +606,7 @@ def test_reader_event_basis_rejects_string_bounds(tmp_path) -> None:
     """ISO/relative strings are ambiguous in the NT event clock."""
     recording_id = _write_capture_recording(tmp_path)
     with pytest.raises(ValueError, match="require time_basis='capture'"):
-        nt_recorder.subscribe_offline(
-            topics=["/x"],
+        nt_recorder.describe_window(
             recording_id=recording_id,
             output_dir=str(tmp_path),
             start="+1.0",
@@ -614,7 +626,9 @@ async def test_struct_snapshot_and_live_update(manager, nt_server, tmp_path):
         return await manager.get(name) == {"x": 1}
 
     assert await wait_until(ready)
-    recorder = nt_recorder.Recorder(manager, str(tmp_path), [name], max_capture_rows=2)
+    recorder = nt_recorder.Recorder(
+        manager, str(tmp_path), [name], recording_id=FIXTURE_ID, max_capture_rows=2
+    )
     task = asyncio.create_task(recorder.run())
     try:
         async def has_snapshot():
@@ -628,20 +642,18 @@ async def test_struct_snapshot_and_live_update(manager, nt_server, tmp_path):
         recorder.stop_event.set()
         publisher.close()
         await asyncio.gather(task, return_exceptions=True)
-    rows = nt_recorder.subscribe_offline(topics=[name], output_dir=str(tmp_path))[name]
+    rows = _samples(topics=[name], output_dir=str(tmp_path))["topics"][name]
     assert [row["value"] for row in rows] == [{"x": 1}, {"x": 2}]
     assert rows[0]["immediate"] and "immediate" not in rows[1]
-    info = nt_recorder.get_recording_info(output_dir=str(tmp_path), include_activity=True)
+    info = nt_recorder.get_recording_info(FIXTURE_ID, output_dir=str(tmp_path), include_activity=True)
     assert info["activity"][name]["count"] == 1
 
 
 @pytest.mark.anyio
 async def test_recorder_writes_capture_time(manager: NTManager, tmp_path) -> None:
     """New recordings include a positive wall-clock capture_time per event."""
-    recorder = nt_recorder.Recorder(
-        manager, output_dir=str(tmp_path), prefixes=["/SmartDashboard/"], duration=1.0
-    )
-    path = await recorder.run()
+    recorder = await _capture(manager, tmp_path)
+    path = str(tmp_path / recorder.recording_id)
     with open(path, "r", encoding="utf-8") as file:
         event = json.loads(next(line for line in file if line.strip()))
     assert isinstance(event["capture_time"], float)
@@ -650,14 +662,11 @@ async def test_recorder_writes_capture_time(manager: NTManager, tmp_path) -> Non
 
 
 @pytest.mark.anyio
-async def test_reader_list_recordings_and_most_recent_default(
+async def test_reader_list_recordings_and_replay(
     manager: NTManager, tmp_path
 ) -> None:
-    """list_recordings returns metadata; replay defaults to the most recent file."""
-    recorder = nt_recorder.Recorder(
-        manager, output_dir=str(tmp_path), prefixes=["/SmartDashboard/"], duration=1.0
-    )
-    await recorder.run()
+    """Replay the recording by the ID returned in the listing."""
+    await _capture(manager, tmp_path)
     recordings = nt_recorder.list_recordings(output_dir=str(tmp_path))
     assert len(recordings) >= 1
     for entry in recordings:
@@ -665,31 +674,25 @@ async def test_reader_list_recordings_and_most_recent_default(
         assert entry["capture_duration_seconds"] >= 0.0
         assert entry["event_span_seconds"] >= 0.0
     topic = "/SmartDashboard/test_num"
-    history = nt_recorder.subscribe_offline(topics=[topic], output_dir=str(tmp_path))[topic]
+    history = _samples(
+        topics=[topic], recording_id=recordings[0]["id"], output_dir=str(tmp_path)
+    )["topics"][topic]
     assert len(history) >= 1
 
 
-def test_reader_missing_recording_returns_empty() -> None:
-    """Missing recording_id yields empty results, never raises."""
-    assert (
-        nt_recorder.subscribe_offline(
-            ["/x"], recording_id="nonexistent.ndjson", output_dir="."
-        )
-        == {}
-    )
+def test_missing_recording_info_reports_error() -> None:
     info = nt_recorder.get_recording_info(
         recording_id="nonexistent.ndjson", output_dir="."
     )
     assert "error" in info
 
 
-def test_reader_missing_recording_return_meta_empty() -> None:
-    """return_meta=True on a missing recording returns zeroed metadata."""
-    result = nt_recorder.subscribe_offline(
+def test_reader_missing_recording_empty() -> None:
+    """A missing recording returns zeroed metadata."""
+    result = _samples(
         topics=["/x"],
         recording_id="nonexistent.ndjson",
         output_dir=".",
-        return_meta=True,
     )
     assert result["topics"] == {}
     assert result["rows"] == 0
@@ -710,17 +713,16 @@ def _write_synthetic_recording(tmp_path, topic: str, count: int) -> str:
     return "synthetic.ndjson"
 
 
-def test_reader_exact_topic_return_meta_counts_past_limit(tmp_path) -> None:
-    """Given 10 events and limit=3, return_meta reports rows=3, total_rows=10."""
+def test_reader_exact_topic_counts_past_limit(tmp_path) -> None:
+    """Given 10 events and limit=3, the reader reports rows=3, total_rows=10."""
     recording_id = _write_synthetic_recording(
         tmp_path, "/SmartDashboard/synth", 10
     )
-    result = nt_recorder.subscribe_offline(
+    result = _samples(
         topics=["/SmartDashboard/synth"],
         recording_id=recording_id,
         output_dir=str(tmp_path),
         limit=3,
-        return_meta=True,
     )
     assert result["rows"] == 3
     assert result["total_rows"] == 10
@@ -730,17 +732,16 @@ def test_reader_exact_topic_return_meta_counts_past_limit(tmp_path) -> None:
     assert [entry["value"] for entry in samples] == [0.0, 1.0, 2.0]
 
 
-def test_reader_exact_topic_return_meta_not_truncated(tmp_path) -> None:
+def test_reader_exact_topic_not_truncated(tmp_path) -> None:
     """Given limit >= match count, truncated is False and totals agree."""
     recording_id = _write_synthetic_recording(
         tmp_path, "/SmartDashboard/synth", 10
     )
-    result = nt_recorder.subscribe_offline(
+    result = _samples(
         topics=["/SmartDashboard/synth"],
         recording_id=recording_id,
         output_dir=str(tmp_path),
         limit=10,
-        return_meta=True,
     )
     assert result["rows"] == 10
     assert result["total_rows"] == 10
@@ -749,8 +750,8 @@ def test_reader_exact_topic_return_meta_not_truncated(tmp_path) -> None:
 
 @pytest.mark.parametrize("topics", [["/test/a"], ["/test/a", "/test/b"]])
 @pytest.mark.parametrize("output", ["samples", "summary"])
-@pytest.mark.parametrize("limit", [3, None])
-def test_reader_decimates_before_limit(tmp_path, topics, output, limit) -> None:
+@pytest.mark.parametrize("limit", [3, 1000])
+def test_query_decimates_before_limit(tmp_path, topics, output, limit) -> None:
     """Dense early events must not exhaust the retained-row budget."""
     path = tmp_path / "dense.ndjson"
     # Offset each topic to exercise independent decimation.
@@ -767,11 +768,10 @@ def test_reader_decimates_before_limit(tmp_path, topics, output, limit) -> None:
         output_dir=str(tmp_path),
         sample_interval=1.0,
         limit=limit,
-        format=output,
-        return_meta=True,
+        output=output,
     )
-    result = nt_recorder.subscribe_offline(topics=topics, **kwargs)
-    retained = result["summary" if output == "summary" else "topics"]
+    result = nt_query_recording(topics=topics, **kwargs)
+    retained = result["topics"]
     values = [0, 10, 20] if limit == 3 else [0, 10, 20, 30]
     assert result["rows"] == len(values) * len(topics)
     assert result["total_rows"] == 31 * len(topics)
@@ -790,29 +790,8 @@ def test_reader_decimates_before_limit(tmp_path, topics, output, limit) -> None:
             assert retained[topic]["mean"] == sum(values) / len(values)
 
 
-def test_reader_exact_topic_return_meta_summary(tmp_path) -> None:
-    """return_meta with format=summary nests the summary under 'summary'."""
-    recording_id = _write_synthetic_recording(
-        tmp_path, "/SmartDashboard/synth", 10
-    )
-    result = nt_recorder.subscribe_offline(
-        topics=["/SmartDashboard/synth"],
-        recording_id=recording_id,
-        output_dir=str(tmp_path),
-        limit=3,
-        format="summary",
-        return_meta=True,
-    )
-    assert result["rows"] == 3
-    assert result["total_rows"] == 10
-    assert result["truncated"] is True
-    summary = result["summary"]["/SmartDashboard/synth"]
-    assert summary["count"] == 3
-    assert summary["last_value"] == 2.0
-
-
-def test_reader_subscribe_offline_return_meta_counts_past_limit(tmp_path) -> None:
-    """subscribe_offline return_meta counts all matches across topics."""
+def test_reader_subscribe_offline_counts_past_limit(tmp_path) -> None:
+    """The reader counts all matches across topics."""
     for i in range(10):
         event = {"time": 1000.0 + i, "topic": "/SmartDashboard/synth", "value": float(i)}
         (tmp_path / "synthetic.ndjson").open("a", encoding="utf-8").write(
@@ -823,34 +802,17 @@ def test_reader_subscribe_offline_return_meta_counts_past_limit(tmp_path) -> Non
         (tmp_path / "synthetic.ndjson").open("a", encoding="utf-8").write(
             json.dumps(event) + "\n"
         )
-    result = nt_recorder.subscribe_offline(
+    result = _samples(
         ["/SmartDashboard/"],
         recording_id="synthetic.ndjson",
         output_dir=str(tmp_path),
         limit=3,
-        return_meta=True,
     )
     assert result["rows"] == 6  # 3 per topic x 2 topics
     assert result["total_rows"] == 14  # 10 + 4, counted past the clip
     assert result["truncated"] is True
     assert len(result["topics"]["/SmartDashboard/synth"]) == 3
     assert len(result["topics"]["/SmartDashboard/other"]) == 3
-
-
-def test_reader_default_path_has_no_meta_keys(tmp_path) -> None:
-    """return_meta=False (default) keeps the exact legacy return shapes."""
-    recording_id = _write_synthetic_recording(
-        tmp_path, "/SmartDashboard/synth", 10
-    )
-    result = nt_recorder.subscribe_offline(
-        ["/SmartDashboard/"],
-        recording_id=recording_id,
-        output_dir=str(tmp_path),
-        limit=3,
-    )
-    assert set(result) == {"/SmartDashboard/synth"}
-    for entry in result["/SmartDashboard/synth"]:
-        assert sorted(entry) == ["time", "value"]
 
 
 def _count_lines(path: str) -> int:
@@ -868,10 +830,10 @@ async def test_recorder_max_capture_rows_stops_capture(
         manager,
         output_dir=str(tmp_path),
         prefixes=["/SmartDashboard/"],
-        duration=5.0,
+        recording_id=FIXTURE_ID,
         max_capture_rows=3,
     )
-    path = await recorder.run()
+    path = await asyncio.wait_for(recorder.run(), timeout=5)
     assert isinstance(path, str)
     assert _count_lines(path) == 3
     assert recorder.rows == 3
@@ -893,20 +855,13 @@ async def test_recorder_sample_interval_reduces_rows(
             await asyncio.sleep(0.05)
 
     async def record(subdir: str, **kwargs) -> int:
-        recorder = nt_recorder.Recorder(
-            manager,
-            output_dir=str(tmp_path / subdir),
-            prefixes=["/SmartDashboard/"],
-            duration=1.0,
-            **kwargs,
-        )
-        path = await recorder.run()
-        return _count_lines(path)
+        churn_task = asyncio.create_task(churn())
+        recorder = await _capture(manager, tmp_path / subdir, **kwargs)
+        await churn_task
+        return recorder.rows
 
-    churn_task = asyncio.create_task(churn())
     unfiltered = await record("unfiltered")
     filtered = await record("filtered", sample_interval=0.2)
-    await churn_task
     assert filtered < unfiltered
 
 
@@ -925,18 +880,11 @@ async def test_recorder_change_only_drops_small_changes(
             await asyncio.sleep(0.05)
 
     churn_task = asyncio.create_task(churn())
-    recorder = nt_recorder.Recorder(
-        manager,
-        output_dir=str(tmp_path),
-        prefixes=["/SmartDashboard/"],
-        duration=1.0,
-        change_only=1.5,
-    )
-    path = await recorder.run()
+    recorder = await _capture(manager, tmp_path, change_only=1.5)
     await churn_task
-    history = nt_recorder.subscribe_offline(topics=[topic], output_dir=str(tmp_path))[topic]
+    history = _samples(topics=[topic], output_dir=str(tmp_path))["topics"][topic]
     assert len(history) == 1
-    assert _count_lines(path) >= len(FIXTURE_NAMES)
+    assert recorder.rows >= len(FIXTURE_NAMES)
 
 
 @pytest.mark.anyio
@@ -944,10 +892,8 @@ async def test_recorder_stats_topics_and_not_truncated(
     manager: NTManager, tmp_path
 ) -> None:
     """Unfiltered run: truncated is False and topics matches the file."""
-    recorder = nt_recorder.Recorder(
-        manager, output_dir=str(tmp_path), prefixes=["/SmartDashboard/"], duration=1.0
-    )
-    path = await recorder.run()
+    recorder = await _capture(manager, tmp_path)
+    path = str(tmp_path / recorder.recording_id)
     assert recorder.truncated is False
     topics_in_file: set[str] = set()
     with open(path, "r", encoding="utf-8") as file:
