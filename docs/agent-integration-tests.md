@@ -5,7 +5,7 @@ Use this runbook to answer two questions separately:
 1. Can an agent invoke every NT MCP tool through its actual MCP client and verify the results?
 2. Can an agent diagnose a telemetry problem using the tools and their descriptions?
 
-**Current readiness:** The prompts and manual procedure are here. The dedicated fixture described below has yet to be implemented. An unmodified simulation supports a useful exploratory baseline. Mark missing prerequisites **BLOCKED**; a baseline alone cannot pass full acceptance. `tools/e2e_check.py --external` calls Python functions directly and cannot establish MCP coverage.
+**Current readiness:** The [simulation fixture and wiring helper](../integration/fixtures/README.md) are available for full testing. An unmodified simulation supports an exploratory baseline. Mark missing prerequisites **BLOCKED**; a baseline alone cannot pass full acceptance. `tools/e2e_check.py --external` calls Python functions directly and cannot establish MCP coverage.
 
 ## Responsibilities and isolation
 
@@ -42,7 +42,7 @@ Record both revisions, dirty status, run path, date, agent/model and client vers
 
 ## 2. Fixture contract for full testing
 
-Keep reusable fixture source in **`nt-mcp-server/integration/fixtures/`**. Copy it into `$sim` for the run. Make all robot wiring changes in `$sim` only. Never commit them in the robot repository.
+Use the fixture in **`nt-mcp-server/integration/fixtures/`**. Make all robot wiring changes in `$sim` only. Never commit them in the robot repository.
 
 The fixture must run only in simulation, including while disabled. Use a nonblocking periodic callback. Publish under `/IntegrationTest/`:
 
@@ -60,13 +60,15 @@ The fixture must run only in simulation, including while disabled. Use a nonbloc
 
 Keep the fixture independent of actuators. Allow time for subscription and scheduling; use observed changes and ranges instead of requiring exact delivery rates. `Echo` proves robot-side observation of a fresh value. Reading back `Input` alone is insufficient.
 
-For debug coverage, from `$server` copy the agent into `$sim`:
+Inspect the detached `robot.py` first. For the supported legacy `DebugConsole` layout, copy the agent into `$sim`, then run the helper from `$server` to copy the fixture and wire both components:
 
 ```powershell
 Copy-Item "$server\nt_mcp_server\debug_agent.py" "$sim\debug_agent.py"
+uv run python "$server\integration\fixtures\wire_robot.py" --project "$sim"
+git -C "$sim" diff -- robot.py
 ```
 
-Inspect the detached `robot.py` before wiring. The older `DebugConsole` uses `/Debug/Cmd` and `/Debug/Out`. Replace its import and construction in the worktree with the installed `DebugAgent`, passing the robot and the temporary token from the simulation environment. Construct it once at the end of `robotInit`; retain exactly one `self.debug.periodic()` at the end of `robotPeriodic`. Do not start both consoles. Confirm the legacy console is absent before exposing debug tools.
+Verify that `robotInit` constructs the copied `DebugAgent` once with the robot and temporary `NT_DEBUG_TOKEN` from the simulation environment, then attaches the fixture. Check for exactly one `self.debug.periodic()` at the end of `robotPeriodic`. Confirm the legacy console (`/Debug/Cmd` and `/Debug/Out`) is absent before exposing debug tools. If the helper rejects the layout, stop and inspect the disposable checkout.
 
 **Private phase B setup:** restart from a clean simulation state. For a scored fault trial, publish two simulated measurements of the same stationary joint and an independent reference under a neutral telemetry prefix. In one measurement add a fixed +5° offset. Record the exact topic names, units, reference, injected change and start time privately. Verify the fault independently before grading. Do not alter control inputs or real subsystem state. Run a separate clean trial with the same signals and zero offset to check for false positives. Without these signals use the baseline prompt only.
 

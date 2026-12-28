@@ -1,7 +1,7 @@
 """Tool-level integration tests for :mod:`nt_mcp_server`.
 
-Starts an in-process pyntcore NT4 server on port 5810 and calls MCP tool
-functions directly without stdio transport. The module-scoped ``mcp_synced``
+Starts an in-process pyntcore NT4 server on port 5810. Most tests call tools
+directly; the smoke client also checks stdio. The module-scoped ``mcp_synced``
 fixture connects the default client instance once and waits for fixture topics
 to sync. Sync tools run directly; async tools run under ``pytest.mark.anyio``.
 """
@@ -22,6 +22,7 @@ from fastmcp import Client
 import nt_mcp_server
 from nt_mcp_server import nt_recorder
 from nt_mcp_server.nt_types import enforce_max_chars
+from tools import mcp_client_check
 
 PORT = 5810
 
@@ -1747,3 +1748,13 @@ async def test_budget_query_recording_single_topic_limit_reports_true_total(
     assert result["total_rows"] == topic_events
     assert result["truncated"] is (topic_events > 2)
     assert len(result["topics"][topic]) == 2
+
+
+def test_stdio_client_reads_pose(nt_server) -> None:
+    """Run the shipped smoke client against a real pose publisher."""
+    pose = nt_server.getDoubleTopic("/SmartDashboard/Swerve/Pose X").publish()
+    try:
+        pose.set(1.25)
+        assert mcp_client_check.main() == 0
+    finally:
+        pose.close()

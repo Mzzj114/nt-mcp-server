@@ -1,6 +1,8 @@
 # Live Robot Debug Agent Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **Archive:** This plan predates removal of the installer and patch/revert
+> operations. Use the [current debug guide](../../../README.md#live-debug-channel)
+> for setup and supported tools.
 
 **Goal:** Give agents a dedicated over-NetworkTables debug channel that runs code on a live robot and swaps new module source into running objects in memory, with trustworthy correlated results and visible tracebacks.
 

@@ -1,5 +1,8 @@
 # Live robot debug agent over NetworkTables — design
 
+> **Archive:** This design predates removal of the installer and patch/revert
+> operations. See the [current debug guide](../../../README.md#live-debug-channel).
+
 > **Split (2026-11-30):** the in-memory patch engine (`nt_debug_patch` /
 > `nt_debug_revert`) is reviewed separately in a stacked PR. This document is
 > the combined design; the patch sections describe that companion change. The

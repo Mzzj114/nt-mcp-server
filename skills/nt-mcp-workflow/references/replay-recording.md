@@ -21,7 +21,7 @@ Search robot code for `SmartDashboard`, `NetworkTables`, and `Field2d` to see wh
 
 `capture_duration_seconds` measures actual capture time. `event_span_seconds` spans NT timestamps and can include older immediate values. Legacy files without sidecars fall back to event span and report `duration_source="event_span"`.
 
-## 3. Query samples or summaries
+## 3. Query samples, summaries or activity windows
 
 `nt_query_recording` handles single-topic history and multi-topic reads:
 
@@ -36,20 +36,26 @@ nt_query_recording(
 
 Select topics with exact `topics`, `prefixes`, `regex`, or `wildcard`. Entries in one list OR together, and different selector kinds AND together. You must supply at least one selector, and bare `prefixes=["/"]` fails unless paired with a narrowing selector.
 
-Both modes return `recording_id`, `topics` keyed by topic name, `rows`, `total_rows`, and `truncated`:
+Every successful query returns the resolved `recording_id` and `window`, `topics` keyed by topic name, `rows`, `total_rows`, and `truncated`.
 
-- `output="samples"` is the default and returns timestamp and value rows.
-- `output="summary"` returns statistics over retained rows, including count and last value.
+| `output` | What you get per topic | What `total_rows` counts across topics |
+| --- | --- | --- |
+| `"samples"` (default) | Timestamp and value rows; initial snapshots carry `immediate: true` | Matching events before decimation and limits |
+| `"summary"` | Statistics over retained events, including count and last value | Matching events before decimation and limits |
+| `"windows"` | Contiguous intervals with start, end, duration, sample count and mean interval | Matching windows before limits |
+
+For `output="windows"`, a gap **greater than** `window_gap_seconds` (default 1.0) between consecutive events on the same topic starts a new window. For example, with `window_gap_seconds=2` and `limit=1`, three intervals on a single selected topic produce `rows=1`, `total_rows=3`, `truncated=true`.
 
 Window and cap the query with these parameters:
 
-- `start` is inclusive and `end` is exclusive on the selected time basis, defaulting to NT event timestamps.
-- `last_seconds` counts back from the latest NT event timestamp rather than wall-clock capture end when using `time_basis="event"`.
-- `sample_interval` keeps at most one sample per N seconds per topic.
-- `limit` keeps at most N events per topic, defaulting to 1000 with a maximum of 5000.
-- `max_rows` caps total retained events across all topics at 5000 by default and maximum.
+- Check `window.basis`. The default is `time_basis="capture"` when the sidecar provides capture start and advertises per-event `capture_time`. Legacy files use `time_basis="event"` (NT last-change timestamps) and cannot use capture time.
+- `start` is inclusive and `end` is exclusive. Capture time also accepts ISO-8601 timestamps or `"+seconds"` relative to capture start.
+- `last_seconds` counts back from the latest event on the selected clock across the whole recording. A quiet tail after the last event does not extend that bound.
+- `sample_interval` spaces retained events per topic for samples and summaries. Windows use all matching events with positive timestamps.
+- `limit` keeps at most N events or windows per topic (default 1000, maximum 5000).
+- `max_rows` caps the total across all topics (default and maximum 5000).
 
-Both sample and summary responses obey the 60,000-character ceiling. `total_rows` counts matching events before limits and decimation, while `rows` counts what survived. If `truncated` is true, you are seeing a subset; narrow the selectors or time window before drawing conclusions. See `references/analysis-gotchas.md`.
+All three modes obey the 60,000-character ceiling. `rows` counts retained events for samples and summaries, or retained windows for windows. If `truncated` is true, narrow the selectors or time window before drawing conclusions. See `references/analysis-gotchas.md`.
 
 Omitting `recording_id` picks the most recently modified file and returns its resolved id. Pin that id on follow-up queries so a new recording does not switch the file out from under you.
 

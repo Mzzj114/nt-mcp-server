@@ -1,4 +1,8 @@
-# nt-mcp-server notes and current workflow
+# Archived incident notes: MK4i swerve steering
+
+> Historical record from September 2026. Tool names and workarounds below
+> predate the current server. See the [README](README.md) and
+> [investigation workflow](skills/nt-mcp-workflow/SKILL.md) for current usage.
 
 Date: 2026-09-17
 Context: debugging the MK4i swerve steering while connected to the real robot

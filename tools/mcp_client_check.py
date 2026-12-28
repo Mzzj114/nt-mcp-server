@@ -1,7 +1,7 @@
 """Headless stdio MCP client smoke check for nt_mcp_server.
 
 Spawns ``python -m nt_mcp_server``, runs ``initialize``, ``nt_connect``,
-``nt_list_topics``, and ``nt_get`` over JSON-RPC stdio against a live sim or
+``nt_list_topics``, and ``nt_read_topics`` over JSON-RPC stdio against a live sim or
 loopback NT4 server on port 5810, and exits 0 when the Swerve pose is a float.
 
 Usage: ``uv run python tools\\mcp_client_check.py``
@@ -96,17 +96,23 @@ class MCPClient:
                 return response["result"]
         raise TimeoutError(f"no response for {method} within {REQUEST_TIMEOUT_SECONDS}s")
 
+    def call_live(self, name: str, **arguments: Any) -> dict[str, Any]:
+        """Read a live tool's JSON payload, preserving any MCP error text."""
+        result = self.call("tools/call", {"name": name, "arguments": arguments})
+        content = result.get("content", [])
+        text = content[0].get("text", "") if content else ""
+        if result.get("isError"):
+            raise RuntimeError(f"{name}: {text}")
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"{name} returned invalid JSON: {text!r}") from exc
+        if not isinstance(payload, dict) or payload.get("connected") is not True:
+            raise RuntimeError(f"{name} did not report a connection: {payload!r}")
+        return payload
+
     def stderr_tail(self, n: int = 20) -> str:
         return "\n".join(self._stderr_lines[-n:])
-
-
-def _text_of(result: dict[str, Any]) -> str:
-    """Extract the text payload of a tools/call result."""
-    content = result.get("content", [])
-    if not content:
-        return ""
-    block = content[0]
-    return block.get("text", "") if isinstance(block, dict) else ""
 
 
 def main() -> int:
@@ -132,40 +138,27 @@ def main() -> int:
         print(f"PASS: initialize negotiated protocolVersion={init_result.get('protocolVersion')!r}")
         client.notify("notifications/initialized")
 
-        connect_text = _text_of(
-            client.call("tools/call", {"name": "nt_connect", "arguments": {}})
-        )
-        print(f"INFO: nt_connect -> {connect_text!r}")
-        if "connected" not in connect_text:
-            failures.append(f"nt_connect returned {connect_text!r}")
+        connection = client.call_live("nt_connect")
+        print(f"PASS: nt_connect -> {connection!r}")
 
-        topics_text = _text_of(
-            client.call("tools/call", {"name": "nt_list_topics", "arguments": {}})
-        )
-        topics_result = json.loads(topics_text)
-        topics = topics_result.get("topics", []) if isinstance(topics_result, dict) else topics_result
-        pose_topics = [t for t in topics if "Swerve/Pose X" in t]
-        print(
-            f"PASS: nt_list_topics returned {len(topics)} topics; "
-            f"pose matches: {pose_topics}"
-        )
-        if not pose_topics:
-            failures.append("nt_list_topics did not contain Swerve/Pose X")
+        topics = client.call_live("nt_list_topics").get("topics")
+        if isinstance(topics, list) and POSE_TOPIC in topics:
+            print(f"PASS: nt_list_topics returned {len(topics)} topics including {POSE_TOPIC}")
+        else:
+            failures.append(f"nt_list_topics did not contain {POSE_TOPIC!r}")
 
-        get_text = _text_of(
-            client.call(
-                "tools/call",
-                {"name": "nt_get", "arguments": {"topic": POSE_TOPIC}},
-            )
-        )
-        get_result = json.loads(get_text)
-        value = get_result.get("value") if isinstance(get_result, dict) else get_result
-        is_float = isinstance(value, float) and not isinstance(value, bool)
-        print(f"{'PASS' if is_float else 'FAIL'}: nt_get({POSE_TOPIC!r}) -> {value!r} (bare float)")
-        if not is_float:
-            failures.append(f"nt_get returned {get_result!r}, expected a wrapped bare float")
+        result = client.call_live("nt_read_topics", topics=[POSE_TOPIC])
+        values = result.get("values")
+        value = values.get(POSE_TOPIC) if isinstance(values, dict) else None
+        if isinstance(value, float):
+            print(f"PASS: nt_read_topics returned {value!r} for {POSE_TOPIC}")
+        else:
+            failures.append(f"nt_read_topics expected a float for {POSE_TOPIC!r}, got {result!r}")
+    except (RuntimeError, TimeoutError) as exc:
+        failures.append(str(exc))
     finally:
-        client._send({"jsonrpc": "2.0", "method": "shutdown"})
+        assert proc.stdin is not None
+        proc.stdin.close()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:

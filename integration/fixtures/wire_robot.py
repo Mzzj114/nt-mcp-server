@@ -2,9 +2,9 @@
 
 This is operator tooling for ``docs/agent-integration-tests.md``. It only
 modifies the project passed with ``--project``; never run it against the
-production robot checkout. It replaces the legacy ``DebugConsole`` wiring with
-the installed ``DebugAgent`` and appends the simulation fixture installation at
-the end of ``robotInit``.
+production robot checkout. First copy ``nt_mcp_server/debug_agent.py`` beside
+``robot.py``. This helper replaces the legacy ``DebugConsole`` wiring with
+``DebugAgent`` and attaches the simulation fixture at the end of ``robotInit``.
 """
 
 from __future__ import annotations

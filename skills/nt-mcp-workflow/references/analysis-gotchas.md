@@ -44,18 +44,16 @@ FRC robots often have both NT3 (port 1735) and NT4 (port 5810) servers running s
 
 ## 5. Never read an active recording
 
-The offline reader functions (`subscribe_offline`, `list_recordings`, etc.) have no writer detection. They open the file and read whatever is on disk. Reading while a `Recorder` still appends lines exposes half-written lines and a growing file, causing JSON parse errors or silently incomplete results.
-
-The MCP tools `nt_get_recording_info` and `nt_query_recording` reject active recordings managed by that MCP server. Close any external writer before reading its file.
+Call `nt_stop_recording` and wait for the receipt before analysis. `nt_get_recording_info` and `nt_query_recording` reject active recordings managed by that MCP server. Close any external writer first: the server cannot detect it, and a growing file may expose incomplete lines or silently omit later events.
 
 This was a real failure mode during the investigation: an agent tried to analyze a recording while the recorder was still running and got garbled results.
 
 ## 6. Truncation is explicit
 
-Whenever a tool returns a subset of the matching data, the response says so:
+Check these fields on every successful `nt_query_recording` response:
 
 - `truncated` is true when more data exists than the tool returned.
-- `rows` is the number of rows returned.
-- `total_rows` is the total number of matching rows in the recording when metadata is enabled.
+- `rows` counts retained events for samples and summaries, or retained activity windows for `output="windows"`.
+- `total_rows` counts matching events before decimation and limits, or activity windows before limits. See `references/replay-recording.md` for examples.
 
 Never treat a clipped series as the full story. If `truncated` is true, narrow your prefix, shorten the time window, or raise the row budget. During our investigation we treated a 500-row response as complete and missed the `truncated` flag right in front of us.
