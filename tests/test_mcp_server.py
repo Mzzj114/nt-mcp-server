@@ -73,20 +73,20 @@ async def test_all_tools_publish_safety_annotations() -> None:
     for tool in tools:
         annotations = tool.annotations
         assert annotations is not None
-        assert annotation_fields <= set(annotations.model_dump(exclude_none=False))
+        assert annotation_fields <= set(annotations.model_dump(by_alias=True, exclude_none=True))
 
-    assert by_name["nt_read_topics"].annotations.readOnlyHint is True
-    assert by_name["nt_read_topics"].annotations.openWorldHint is True
+    assert by_name["nt_read_topics"].annotations.read_only_hint is True
+    assert by_name["nt_read_topics"].annotations.open_world_hint is True
     wait = by_name["nt_wait_for_value"].annotations
-    assert wait.readOnlyHint and wait.openWorldHint and not wait.destructiveHint
-    assert by_name["nt_write_topics"].annotations.readOnlyHint is False
-    assert by_name["nt_write_topics"].annotations.destructiveHint is True
-    assert by_name["nt_query_recording"].annotations.readOnlyHint is True
-    assert by_name["nt_query_recording"].annotations.openWorldHint is False
-    assert by_name["nt_debug_status"].annotations.readOnlyHint is True
-    assert by_name["nt_debug_run"].annotations.destructiveHint is True
-    assert by_name["nt_debug_logs"].annotations.readOnlyHint is False
-    assert by_name["nt_debug_logs"].annotations.destructiveHint is True
+    assert wait.read_only_hint and wait.open_world_hint and not wait.destructive_hint
+    assert by_name["nt_write_topics"].annotations.read_only_hint is False
+    assert by_name["nt_write_topics"].annotations.destructive_hint is True
+    assert by_name["nt_query_recording"].annotations.read_only_hint is True
+    assert by_name["nt_query_recording"].annotations.open_world_hint is False
+    assert by_name["nt_debug_status"].annotations.read_only_hint is True
+    assert by_name["nt_debug_run"].annotations.destructive_hint is True
+    assert by_name["nt_debug_logs"].annotations.read_only_hint is False
+    assert by_name["nt_debug_logs"].annotations.destructive_hint is True
 
 
 @pytest.mark.anyio
@@ -95,11 +95,11 @@ async def test_mcp_schemas_describe_and_validate_parameters() -> None:
     async with Client(nt_mcp_server.mcp) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
         for tool in tools.values():
-            for name, parameter in tool.inputSchema.get("properties", {}).items():
+            for name, parameter in tool.input_schema.get("properties", {}).items():
                 assert parameter.get("description"), (tool.name, name)
-        query = tools["nt_query_recording"].inputSchema["properties"]
+        query = tools["nt_query_recording"].input_schema["properties"]
         assert query["output"]["enum"] == ["summary", "samples", "windows"]
-        read = tools["nt_read_topics"].inputSchema["properties"]
+        read = tools["nt_read_topics"].input_schema["properties"]
         assert read["include_metadata"]["type"] == "boolean"
         assert read["include_metadata"]["default"] is False
         for name, arguments in [
@@ -114,11 +114,11 @@ async def test_mcp_schemas_describe_and_validate_parameters() -> None:
             ("nt_stop_recording", {"recording_id": "../outside.ndjson"}),
         ]:
             result = await client.call_tool_mcp(name, arguments)
-            assert result.isError, (name, arguments)
+            assert result.is_error, (name, arguments)
         # Transport remains usable after validation errors and exposes a text fallback.
         result = await client.call_tool_mcp("nt_connection_info", {})
-        assert result.isError is False
-        assert result.structuredContent is not None
+        assert result.is_error is False
+        assert result.structured_content is not None
         assert any(item.type == "text" for item in result.content)
 
 
@@ -265,8 +265,8 @@ async def test_nt_read_topics_metadata_over_mcp(mcp_synced: None) -> None:
         result = await client.call_tool_mcp(
             "nt_read_topics", {"topics": [topic], "include_metadata": True}
         )
-    assert result.isError is False
-    response = result.structuredContent
+    assert result.is_error is False
+    response = result.structured_content
     assert response["connected"] is True
     assert response["values"] == {topic: 42.0}
     metadata = response["metadata"][topic]

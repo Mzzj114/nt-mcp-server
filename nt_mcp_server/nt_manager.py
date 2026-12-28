@@ -13,17 +13,12 @@ import re
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from importlib.metadata import PackageNotFoundError, version
-from typing import Any
+from typing import Any, assert_never
 
 import ntcore
 
 from .nt_structs import decode
 from .nt_types import TopicSelector, array_kind, to_jsonable, type_warning
-
-try:  # assert_never: typing on 3.11+, typing_extensions on 3.10
-    from typing import assert_never
-except ImportError:  # pragma: no cover - Python 3.10
-    from typing_extensions import assert_never
 
 # Polling bounds for async NT4 reads after creating a subscription.
 _READ_TIMEOUT_SECONDS = 1.0

@@ -15,6 +15,7 @@ The server speaks stdio. MCP clients such as opencode launch it through `opencod
 Package `nt_mcp_server/` (the NT and recording layers stay strictly layered — each lower layer knows nothing about the one above):
 
 - `__init__.py` — FastMCP `mcp` instance + all 17 tool definitions. **Imports no ntcore.** Tools delegate to the module-level `manager = NTManager()`; the debug tools also construct `DebugClient(manager)`. Sync tools (`nt_write_topics`, `nt_disconnect`, etc.) are plain functions; read tools are `async`.
+- `skills/nt-mcp-workflow/` — source for the MCP Skills extension. Setuptools packages the workflow under `nt_mcp_server/skills/`. When adding file types or directories, update the package data patterns and `tests/test_mcp_skills.py` together.
 - `nt_manager.py` — `NTManager`: pure NT4 client lifecycle + reads, writes and recording events. No MCP/FastMCP imports. Lazy default instance via `ntcore.NetworkTableInstance.getDefault()`.
 - `nt_recorder.py` — `Recorder` requires a recording ID and a positive byte cap. Capture runs until `stop_event` or a limit. The synchronous NDJSON readers are internal helpers. MCP resolves a closed recording ID, validates a `TopicSelector`, and calls `describe_window` once per query. `subscribe_offline` and `get_windows` use that selector and window and return `topics`, `rows`, `total_rows`, `truncated` and `window`. MCP computes summaries after applying row budgets. `get_recording_info(include_activity=True)` adds per-topic timing.
 - `nt_types.py` — value normalization (`to_jsonable`), homogeneous-list classification, summaries. Pure, no connection state.
@@ -85,5 +86,5 @@ Leave `conftest.py` out on purpose. `test_nt_manager.py`, `test_mcp_server.py`, 
 
 ## Dependencies and env
 
-- `pyproject.toml` and `requirements.txt` pin `fastmcp==3.4.7` and `pyntcore==2026.2.2`. `numpy` is optional and normalized only when installed.
-- Python requirement is `>=3.10`, and the dev `.venv` runs Python 3.14. Run commands with `uv run`.
+- Keep dependency pins in `pyproject.toml` and `requirements.txt` in sync. `numpy` is optional and normalized only when installed.
+- The server requires Python 3.11+, and the dev `.venv` runs Python 3.14. Run commands with `uv run`.

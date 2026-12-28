@@ -13,11 +13,13 @@ import os
 import time
 import uuid
 from collections import deque
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastmcp import FastMCP
+from fastmcp import FastMCP, Skill
 from fastmcp.server.middleware import Middleware
-from fastmcp.tools.tool import ToolResult
+from fastmcp.skills.provider import SkillCatalogProvider
+from fastmcp.tools import ToolResult
 from pydantic import Field
 
 from .nt_manager import NTConnectError, NTManager
@@ -25,7 +27,17 @@ from .nt_debug import DebugClient
 from .nt_types import TopicSelector, enforce_max_chars, round_robin_rows, summarize
 from . import nt_recorder
 
-mcp = FastMCP("NetworkTables")
+
+def _workflow_skill() -> Skill:
+    # Setuptools places the checkout's top-level skills/ inside the wheel package.
+    package = Path(__file__).resolve().parent
+    root = package / "skills"
+    if not root.is_dir():
+        root = package.parent / "skills"
+    return Skill.from_directory(root / "nt-mcp-workflow")
+
+
+mcp = FastMCP("NetworkTables", providers=[SkillCatalogProvider([_workflow_skill()])])
 manager = NTManager()
 logger = logging.getLogger(__name__)
 

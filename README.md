@@ -59,6 +59,17 @@ Add the server to the project's `opencode.jsonc`:
 
 Verify the connection with `opencode mcp list`.
 
+## NetworkTables workflow skill
+
+The server publishes [nt-mcp-workflow](skills/nt-mcp-workflow/SKILL.md) through
+the [MCP Skills extension](https://modelcontextprotocol.io/extensions/skills/overview)
+(`io.modelcontextprotocol/skills`). Clients that support the extension can
+discover the skill and load its instructions and six reference guides on demand,
+even when disconnected from the robot. No separate skill installation is needed.
+
+With the OpenCode server key `nt` above, look for `nt:nt-mcp-workflow` after
+reconnecting. Clients without Skills support can still use all 17 tools.
+
 ## Tools
 
 The server exposes 17 tools (14 live + 3 offline). Every live response includes a `connected` flag. Reads and writes have separate tools; four `nt_debug_*` tools talk to a robot-side agent instead of to topics (see [Live debug channel](#live-debug-channel)).
@@ -222,7 +233,7 @@ Recordings are local to the server host; no robot-side changes are needed.
 
 ## Development
 
-- Python 3.14.0 venv in `.venv`; deps installed from `requirements.txt` (`fastmcp==3.4.7`, `pyntcore==2026.2.2`).
+- The MCP server requires Python 3.11 or newer. `uv run` installs the pinned dependencies from `pyproject.toml` and `uv.lock`.
 - Tests: `uv run --with pytest pytest tests/ -v` (`pytest` is not a project dependency)
 
 To run the mcp server by yourself from a local checkout, start the stdio MCP server with:
