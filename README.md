@@ -270,7 +270,7 @@ For a real robot, connect the development machine to the robot network and call 
 
 ## Release notes
 
-### Unreleased — recording ergonomics
+### 0.4.0 — recording ergonomics
 
 - `nt_start_recording` without selectors records every topic. The file size cap replaces the 5,000-row default. Remove `idle_stop_seconds` from calls and use `nt_stop_recording` to end a test.
 - Reads and recordings decode WPILib structs. Recording queries and activity use capture time when available.
